@@ -30,11 +30,22 @@ pub struct ChatClient {
 }
 
 impl ChatClient {
-    pub fn openrouter(api_key: String, deny_data_collection: bool) -> Result<Self, AiError> {
+    pub fn openrouter(
+        api_key: String,
+        deny_data_collection: bool,
+        require_zdr: bool,
+    ) -> Result<Self, AiError> {
         let client = build_http_client()?;
         let mut extra_body = Map::new();
+        let mut provider = Map::new();
         if deny_data_collection {
-            extra_body.insert("provider".to_string(), json!({ "data_collection": "deny" }));
+            provider.insert("data_collection".to_string(), json!("deny"));
+        }
+        if require_zdr {
+            provider.insert("zdr".to_string(), json!(true));
+        }
+        if !provider.is_empty() {
+            extra_body.insert("provider".to_string(), Value::Object(provider));
         }
 
         Ok(Self {
@@ -212,6 +223,12 @@ struct OpenRouterKeyData {
     label: Option<String>,
     #[serde(default)]
     limit_remaining: Option<f64>,
+    #[serde(default)]
+    usage_daily: Option<f64>,
+    #[serde(default)]
+    usage_weekly: Option<f64>,
+    #[serde(default)]
+    usage_monthly: Option<f64>,
 }
 
 /// Verifies an OpenRouter API key via `GET /api/v1/key`.
@@ -258,6 +275,18 @@ pub async fn test_openrouter_key(api_key: &str) -> Result<KeyTestResultDto, AiEr
     Ok(KeyTestResultDto {
         label: parsed.data.label,
         limit_remaining: parsed.data.limit_remaining,
+        usage_daily: parsed
+            .data
+            .usage_daily
+            .filter(|v| v.is_finite() && *v >= 0.0),
+        usage_weekly: parsed
+            .data
+            .usage_weekly
+            .filter(|v| v.is_finite() && *v >= 0.0),
+        usage_monthly: parsed
+            .data
+            .usage_monthly
+            .filter(|v| v.is_finite() && *v >= 0.0),
     })
 }
 
@@ -336,7 +365,7 @@ mod tests {
 
     #[test]
     fn request_builder_sets_reasoning_privacy_and_omits_temperature() {
-        let client = ChatClient::openrouter("test-key".to_string(), true).expect("client");
+        let client = ChatClient::openrouter("test-key".to_string(), true, false).expect("client");
 
         for (model, expected_reasoning) in [
             (
@@ -375,7 +404,7 @@ mod tests {
 
     #[test]
     fn request_builder_handles_omit_lowest_effort_and_privacy_off() {
-        let client = ChatClient::openrouter("test-key".to_string(), false).expect("client");
+        let client = ChatClient::openrouter("test-key".to_string(), false, false).expect("client");
 
         let omit_req = ChatRequest {
             model: "custom/model".to_string(),
@@ -402,6 +431,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_builder_sets_zdr_provider_filter() {
+        let req = ChatRequest {
+            model: "anthropic/claude-haiku-5.5".to_string(),
+            system: "sys".to_string(),
+            user: "usr".to_string(),
+            max_tokens: 1024,
+            reasoning: ReasoningMode::EffortNone,
+        };
+
+        let both = ChatClient::openrouter("test-key".to_string(), true, true).expect("both");
+        assert_eq!(
+            both.build_request_body(&req).get("provider"),
+            Some(&json!({ "data_collection": "deny", "zdr": true }))
+        );
+
+        let zdr_only =
+            ChatClient::openrouter("test-key".to_string(), false, true).expect("zdr only");
+        assert_eq!(
+            zdr_only.build_request_body(&req).get("provider"),
+            Some(&json!({ "zdr": true }))
+        );
+    }
+
     /// Opt-in live check (not run in CI):
     /// `OPENROUTER_API_KEY=... cargo test --manifest-path src-tauri/Cargo.toml -- --ignored --nocapture`
     /// Confirms every curated model streams, finishes with `stop`, and emits `reasoning_tokens == 0`.
@@ -409,7 +462,7 @@ mod tests {
     #[ignore = "requires OPENROUTER_API_KEY and network access"]
     fn live_curated_models_check() {
         let api_key = std::env::var("OPENROUTER_API_KEY").expect("OPENROUTER_API_KEY must be set");
-        let client = ChatClient::openrouter(api_key, true).expect("openrouter client");
+        let client = ChatClient::openrouter(api_key, true, false).expect("openrouter client");
         let built = build_prompt(
             &Action::FixGrammar,
             "Teh quick brown fox jumpd over the dog.",

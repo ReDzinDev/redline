@@ -18,6 +18,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "windows": {
       "allowDowngrades": false,
@@ -31,5 +32,16 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA3N0NFRUEwMjlEMDU3MDYKUldRR1Y5QXBvTzU4Qi9aZFRQRVI4ayt3RFlMNjQ5d3owbXhtQ2RXVE1Temc4QytpNVp5Y0NicDgK",
+      "endpoints": [
+        "https://github.com/ReDzinDev/redline/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

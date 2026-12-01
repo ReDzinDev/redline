@@ -1,11 +1,12 @@
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 
 use crate::AppState;
 use crate::ai::chat_client::{ChatClient, test_openrouter_key, validate_custom_model};
@@ -22,7 +23,7 @@ use crate::capture::PasteOutcome;
 use crate::dto::{
     AcceptHistoryMetaDto, AcceptResultDto, ActionRequestDto, ApiErrorDto, AppStatusDto,
     KeyTestResultDto, LintResponseDto, ModelOptionDto, PendingEditorDraft, RewriteStreamEvent,
-    SettingsDto,
+    SettingsDto, UpdateCheckDto, UpdateDownloadEvent, UsageSummaryDto,
 };
 use crate::history::{HistoryEntry, NewHistoryEntry};
 use crate::{secrets, settings, windows_mgr};
@@ -236,6 +237,7 @@ pub fn save_privacy(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     deny_data_collection: bool,
+    require_zdr: bool,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
     let mut guard = state
@@ -243,11 +245,13 @@ pub fn save_privacy(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.deny_data_collection = deny_data_collection;
+    guard.require_zdr = require_zdr;
     settings::save_to_path(&state.settings_path, &guard)
         .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
     log::info!(
-        "updated deny_data_collection={}",
-        guard.deny_data_collection
+        "updated privacy settings: deny_data_collection={} require_zdr={}",
+        guard.deny_data_collection,
+        guard.require_zdr
     );
     Ok(SettingsDto::from(&*guard))
 }
@@ -433,6 +437,178 @@ pub fn clear_history(
 }
 
 #[tauri::command]
+pub fn get_usage_summary(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UsageSummaryDto, ApiErrorDto> {
+    require_window(&window, WINDOW_MAIN)?;
+    Ok(state
+        .usage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .summary())
+}
+
+#[tauri::command]
+pub fn reset_usage(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UsageSummaryDto, ApiErrorDto> {
+    require_window(&window, WINDOW_MAIN)?;
+    let mut guard = state
+        .usage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .reset()
+        .map_err(|err| ApiErrorDto::new("usage_error", Some(err.to_string())))?;
+    log::info!("reset local usage statistics");
+    Ok(guard.summary())
+}
+
+#[tauri::command]
+pub async fn check_for_update(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckDto, ApiErrorDto> {
+    require_window(&window, WINDOW_MAIN)?;
+    let current_version = app.package_info().version.to_string();
+    let updater = app
+        .updater_builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|err| ApiErrorDto::new("updater_error", Some(err.to_string())))?;
+
+    let update = updater
+        .check()
+        .await
+        .map_err(|err| ApiErrorDto::new("updater_error", Some(err.to_string())))?;
+
+    match update {
+        Some(found) => {
+            if found.download_url.scheme() != "https" {
+                return Err(ApiErrorDto::new(
+                    "updater_error",
+                    Some("Update download URL must use HTTPS".to_string()),
+                ));
+            }
+            let dto = UpdateCheckDto {
+                available: true,
+                current_version,
+                version: Some(found.version.clone()),
+                notes: found.body.clone(),
+                pub_date: found.date.map(|d| d.to_string()),
+            };
+            log::info!(
+                "update available: version={}",
+                sanitize_log_value(&found.version, 64)
+            );
+            *state
+                .pending_update
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found);
+            Ok(dto)
+        }
+        None => {
+            *state
+                .pending_update
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            log::info!("no update available (current={current_version})");
+            Ok(UpdateCheckDto {
+                available: false,
+                current_version,
+                version: None,
+                notes: None,
+                pub_date: None,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    on_progress: Channel<UpdateDownloadEvent>,
+) -> Result<(), ApiErrorDto> {
+    require_window(&window, WINDOW_MAIN)?;
+    let pending = state
+        .pending_update
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+
+    let update = match pending {
+        Some(u) => u,
+        None => {
+            let updater = app
+                .updater_builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|err| ApiErrorDto::new("updater_error", Some(err.to_string())))?;
+            updater
+                .check()
+                .await
+                .map_err(|err| ApiErrorDto::new("updater_error", Some(err.to_string())))?
+                .ok_or_else(|| {
+                    ApiErrorDto::new("updater_error", Some("No update available".to_string()))
+                })?
+        }
+    };
+
+    if update.download_url.scheme() != "https" {
+        return Err(ApiErrorDto::new(
+            "updater_error",
+            Some("Update download URL must use HTTPS".to_string()),
+        ));
+    }
+
+    let safe_version = sanitize_log_value(&update.version, 64);
+    log::info!("downloading update version={safe_version}");
+
+    let mut started = false;
+    let mut downloaded: u64 = 0;
+    let bytes = update
+        .download(
+            |chunk_len, total| {
+                if !started {
+                    started = true;
+                    let _ = on_progress.send(UpdateDownloadEvent::Started { total_bytes: total });
+                }
+                downloaded = downloaded.saturating_add(chunk_len as u64);
+                let _ = on_progress.send(UpdateDownloadEvent::Progress {
+                    downloaded_bytes: downloaded,
+                    total_bytes: total,
+                });
+            },
+            || {
+                let _ = on_progress.send(UpdateDownloadEvent::Finished);
+            },
+        )
+        .await
+        .map_err(|err| ApiErrorDto::new("updater_error", Some(err.to_string())))?;
+
+    log::info!("verified update signature for version={safe_version}; launching installer");
+
+    // Allow the app to exit cleanly when the Windows NSIS installer takes over.
+    crate::cancel_all_inflight(&state);
+    state.quitting.store(true, Ordering::SeqCst);
+
+    if let Err(err) = update.install(bytes) {
+        state.quitting.store(false, Ordering::SeqCst);
+        return Err(ApiErrorDto::new("updater_error", Some(err.to_string())));
+    }
+
+    #[cfg(not(windows))]
+    app.restart();
+
+    Ok(())
+}
+
+#[tauri::command]
 pub fn open_external_url(
     app: AppHandle,
     window: tauri::WebviewWindow,
@@ -548,7 +724,7 @@ pub async fn rewrite_text(
         .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?
         .ok_or_else(|| ApiErrorDto::new("ai_no_key", None))?;
 
-    let (model_id, reasoning, deny_data_collection) = {
+    let (model_id, reasoning, deny_data_collection, require_zdr) = {
         let mut guard = state
             .settings
             .lock()
@@ -561,10 +737,15 @@ pub async fn rewrite_text(
         }
         let model = guard.active_model_id().to_string();
         let reasoning = reasoning_mode_for_model(&model, guard.custom_model_reasoning.as_ref());
-        (model, reasoning, guard.deny_data_collection)
+        (
+            model,
+            reasoning,
+            guard.deny_data_collection,
+            guard.require_zdr,
+        )
     };
 
-    let client = ChatClient::openrouter(api_key, deny_data_collection)?;
+    let client = ChatClient::openrouter(api_key, deny_data_collection, require_zdr)?;
     let built = build_prompt(&parsed_action, &text);
     let req = ChatRequest {
         model: model_id.clone(),
@@ -610,6 +791,15 @@ pub async fn rewrite_text(
                     });
                 } else {
                     let unchanged = cleaned_lf == built.normalized_input;
+                    if let Err(err) = app_for_cleanup
+                        .state::<AppState>()
+                        .usage
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record(completion.cost_usd)
+                    {
+                        log::warn!("failed recording local usage entry: {err}");
+                    }
                     log::info!(
                         "rewrite complete: window={} model={} finish={} cost_usd={:?} reasoning_tokens={:?} out_chars={} elapsed_ms={} unchanged={}",
                         stream_key,

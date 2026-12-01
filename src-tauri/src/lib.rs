@@ -9,6 +9,7 @@ mod platform;
 mod secrets;
 mod settings;
 mod tray;
+mod usage;
 mod windows_mgr;
 
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ use crate::grammar::GrammarEngine;
 use crate::history::HistoryStore;
 use crate::platform::focus::TargetWindow;
 use crate::settings::Settings;
+use crate::usage::UsageStore;
 
 const BLUR_DISMISS_GRACE: Duration = Duration::from_millis(350);
 
@@ -59,6 +61,8 @@ pub struct AppState {
     pub settings_recovered: bool,
     pub hotkey_conflict: Mutex<Option<String>>,
     pub history: Mutex<HistoryStore>,
+    pub usage: Mutex<UsageStore>,
+    pub pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
     pub worker: PlatformWorker,
     pub grammar: GrammarEngine,
 }
@@ -346,6 +350,7 @@ pub fn run() {
                 .open_js_links_on_click(false)
                 .build(),
         )
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -374,6 +379,10 @@ pub fn run() {
             commands::get_history,
             commands::clear_history,
             commands::record_history_entry,
+            commands::get_usage_summary,
+            commands::reset_usage,
+            commands::check_for_update,
+            commands::install_update,
             commands::open_external_url,
             commands::open_log_folder,
             commands::lint_text,
@@ -397,6 +406,7 @@ pub fn run() {
             let settings_file = settings::settings_path(&config_dir);
             let mut loaded = settings::load_from_path(&settings_file);
             let history_store = HistoryStore::load_from_path(history::history_path(&data_dir));
+            let usage_store = UsageStore::load_from_path(usage::usage_path(&data_dir));
 
             if validate_hotkey_shortcut(&loaded.settings.hotkey).is_err() {
                 log::warn!("loaded invalid hotkey from settings; resetting to default");
@@ -441,6 +451,8 @@ pub fn run() {
                 settings_recovered: loaded.recovered_from_corrupt,
                 hotkey_conflict: Mutex::new(conflict),
                 history: Mutex::new(history_store),
+                usage: Mutex::new(usage_store),
+                pending_update: Mutex::new(None),
                 worker,
                 grammar,
             });

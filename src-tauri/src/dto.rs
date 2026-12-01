@@ -29,6 +29,7 @@ pub struct SettingsDto {
     pub model: String,
     pub custom_model_id: Option<String>,
     pub deny_data_collection: bool,
+    pub require_zdr: bool,
     pub history_enabled: bool,
     pub auto_run_action: Option<String>,
     pub dialect: String,
@@ -43,6 +44,7 @@ impl From<&Settings> for SettingsDto {
             model: s.model.clone(),
             custom_model_id: s.custom_model_id.clone(),
             deny_data_collection: s.deny_data_collection,
+            require_zdr: s.require_zdr,
             history_enabled: s.history_enabled,
             auto_run_action: s.auto_run_action.clone(),
             dialect: s.dialect.clone(),
@@ -69,6 +71,49 @@ pub struct KeyTestResultDto {
     pub label: Option<String>,
     /// `None` means no limit is set on this key (not account balance).
     pub limit_remaining: Option<f64>,
+    pub usage_daily: Option<f64>,
+    pub usage_weekly: Option<f64>,
+    pub usage_monthly: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsagePeriodDto {
+    pub requests: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummaryDto {
+    pub today: UsagePeriodDto,
+    pub last_7_days: UsagePeriodDto,
+    pub last_30_days: UsagePeriodDto,
+    pub recovered_from_corrupt: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckDto {
+    pub available: bool,
+    pub current_version: String,
+    pub version: Option<String>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum UpdateDownloadEvent {
+    #[serde(rename_all = "camelCase")]
+    Started { total_bytes: Option<u64> },
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Finished,
 }
 
 /// Structured error returned from Rust commands to the UI.
