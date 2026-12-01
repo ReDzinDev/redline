@@ -271,11 +271,16 @@ impl UsageStore {
         self.save()
     }
 
-    fn prune(&mut self, today: i64) {
-        let oldest_keep = today - (MAX_USAGE_DAYS - 1);
-        let newest_keep = today + 1;
-        self.days
-            .retain(|&day, _| (oldest_keep..=newest_keep).contains(&day));
+    fn prune(&mut self, reference_day: i64) {
+        let newest = self
+            .days
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(reference_day)
+            .max(reference_day);
+        let oldest_keep = newest - (MAX_USAGE_DAYS - 1);
+        self.days.retain(|&day, _| day >= oldest_keep);
     }
 
     fn save(&self) -> std::io::Result<()> {
