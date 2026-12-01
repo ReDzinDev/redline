@@ -17,7 +17,7 @@ Select text anywhere on Windows, press **`Ctrl+Alt+G`**, fix typos offline with 
 
 ## Install & Build from Source
 
-Unsigned Windows installer builds (Phase 1 `v0.1.0`) are published on GitHub Releases or can be built directly from source below. Because Phase 1 builds are unsigned, Windows SmartScreen may prompt before running the installer.
+Unsigned Windows installer builds are published on GitHub Releases or can be built directly from source below. Until an Authenticode certificate is configured, Windows SmartScreen may prompt before running the installer.
 
 ### Prerequisites
 
