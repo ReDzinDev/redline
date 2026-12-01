@@ -92,6 +92,22 @@ export const MESSAGES = {
     showDiff: "Show diff",
     hideDiff: "Hide diff",
   },
+  usage: {
+    title: "AI consumption",
+    today: "Today",
+    last7Days: "Last 7 days",
+    last30Days: "Last 30 days",
+    resetButton: "Reset stats",
+    recoveredNotice:
+      "Your previous usage file couldn't be read, so totals were reset (backup saved as usage.bad.json).",
+    formatSpend: (costUsd: number): string => {
+      if (!Number.isFinite(costUsd) || costUsd <= 0) return "$0.00";
+      if (costUsd < 0.0001) return "< $0.0001";
+      if (costUsd < 1) return `$${costUsd.toFixed(4)}`;
+      return `$${costUsd.toFixed(2)}`;
+    },
+    formatRequests: (count: number): string => (count === 1 ? "1 rewrite" : `${count} rewrites`),
+  },
   popup: {
     capturing: "Capturing…",
     headerFrom: (appLabel: string) => (appLabel ? `Redline · from ${appLabel}` : "Redline"),
@@ -171,18 +187,42 @@ export const MESSAGES = {
     customModelSavedNotice: (id: string) => `Using custom model ${id}.`,
     privacyLabel: "Don't use providers that train on your text",
     privacyHelp: "Sends data_collection: deny to exclude providers that retain and train on text.",
+    zdrLabel: "Require Zero Data Retention (ZDR) providers",
+    zdrHelp:
+      "Sends zdr: true so OpenRouter only routes to endpoints that do not retain prompts or outputs. Some models have fewer or no ZDR providers.",
     aboutSectionTitle: "About",
     versionLabel: (v: string) => `Redline v${v}`,
     licensesText: "MIT License · Offline grammar powered by Harper (Apache-2.0).",
     openLogFolderButton: "Open log folder",
     repoLinkButton: "GitHub repository",
+    updater: {
+      checkButton: "Check for updates",
+      checkingButton: "Checking…",
+      upToDate: (version: string) => `You're on the latest version (v${version}).`,
+      available: (version: string) => `Redline v${version} is available.`,
+      installButton: "Download & install",
+      downloading: (pct: number | null) =>
+        pct !== null ? `Downloading update (${pct}%)…` : "Downloading update…",
+      installing: "Signature verified — launching installer…",
+    },
     formatKeyTestSuccess: (res: KeyTestResultDto): string => {
       const name = res.label ? `${res.label} · ` : "";
       const limit =
         res.limitRemaining === null
           ? "no limit on this key"
           : `key limit remaining: $${res.limitRemaining.toFixed(4)}`;
-      return `Key valid — ${name}${limit}`;
+      const usageParts: string[] = [];
+      if (res.usageDaily !== null) {
+        usageParts.push(`$${res.usageDaily.toFixed(4)} today`);
+      }
+      if (res.usageWeekly !== null) {
+        usageParts.push(`$${res.usageWeekly.toFixed(4)} week`);
+      }
+      if (res.usageMonthly !== null) {
+        usageParts.push(`$${res.usageMonthly.toFixed(4)} month`);
+      }
+      const usageSuffix = usageParts.length > 0 ? ` · key spend: ${usageParts.join(" / ")}` : "";
+      return `Key valid — ${name}${limit}${usageSuffix}`;
     },
   },
 } as const;
@@ -345,6 +385,18 @@ export function formatApiError(err: ApiErrorDto): {
         headline: "Couldn't update local history.",
         detail: err.detail,
         nextStep: "none",
+      };
+    case "usage_error":
+      return {
+        headline: "Couldn't update local usage statistics.",
+        detail: err.detail,
+        nextStep: "none",
+      };
+    case "updater_error":
+      return {
+        headline: "Couldn't complete the update check or install.",
+        detail: err.detail,
+        nextStep: "retry",
       };
     case "opener_error":
       return {

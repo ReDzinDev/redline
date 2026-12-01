@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
+  checkForUpdate,
   deleteApiKey,
+  installUpdate,
   isApiError,
   openExternalUrl,
   openLogFolder,
@@ -17,6 +19,7 @@ import {
   type AppStatusDto,
   type ModelOptionDto,
   type SettingsDto,
+  type UpdateCheckDto,
 } from "../lib/ipc";
 import { formatApiError, MESSAGES } from "../lib/messages";
 
@@ -88,6 +91,12 @@ export function SettingsTab({
   const [checkingModel, setCheckingModel] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [generalFeedback, setGeneralFeedback] = useState<Feedback | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [downloadPct, setDownloadPct] = useState<number | null>(null);
+  const [downloadFinished, setDownloadFinished] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckDto | null>(null);
+  const [updateError, setUpdateError] = useState<Feedback | null>(null);
 
   useEffect(() => {
     if (!recordingHotkey) return;
@@ -175,6 +184,46 @@ export function SettingsTab({
       setFeedback(errorToFeedback(err));
     } finally {
       setCheckingModel(false);
+    }
+  }
+
+  async function handleCheckForUpdate() {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    setDownloadPct(null);
+    setDownloadFinished(false);
+    try {
+      const res = await checkForUpdate();
+      setUpdateResult(res);
+    } catch (err: unknown) {
+      setUpdateResult(null);
+      setUpdateError(errorToFeedback(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleInstallUpdate() {
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    setDownloadPct(null);
+    setDownloadFinished(false);
+    try {
+      await installUpdate((evt) => {
+        if (evt.event === "started") {
+          setDownloadPct(evt.totalBytes ? 0 : null);
+        } else if (evt.event === "progress") {
+          if (evt.totalBytes && evt.totalBytes > 0) {
+            setDownloadPct(Math.min(100, Math.round((evt.downloadedBytes / evt.totalBytes) * 100)));
+          }
+        } else if (evt.event === "finished") {
+          setDownloadPct(100);
+          setDownloadFinished(true);
+        }
+      });
+    } catch (err: unknown) {
+      setUpdateError(errorToFeedback(err));
+      setInstallingUpdate(false);
     }
   }
 
@@ -448,7 +497,7 @@ export function SettingsTab({
             type="checkbox"
             checked={settings.denyDataCollection}
             onChange={(e) => {
-              savePrivacy(e.target.checked)
+              savePrivacy(e.target.checked, settings.requireZdr)
                 .then(onSettingsChange)
                 .catch((err: unknown) => setFeedback(errorToFeedback(err)));
             }}
@@ -457,6 +506,23 @@ export function SettingsTab({
           <span className="space-y-0.5">
             <span className="block font-medium text-ink">{MESSAGES.settings.privacyLabel}</span>
             <span className="block text-2xs text-ink-muted">{MESSAGES.settings.privacyHelp}</span>
+          </span>
+        </label>
+
+        <label className="flex items-start gap-2.5 text-xs text-ink">
+          <input
+            type="checkbox"
+            checked={settings.requireZdr}
+            onChange={(e) => {
+              savePrivacy(settings.denyDataCollection, e.target.checked)
+                .then(onSettingsChange)
+                .catch((err: unknown) => setFeedback(errorToFeedback(err)));
+            }}
+            className="mt-0.5 rounded-sm accent-accent focus-visible:ring-2 focus-visible:ring-accent"
+          />
+          <span className="space-y-0.5">
+            <span className="block font-medium text-ink">{MESSAGES.settings.zdrLabel}</span>
+            <span className="block text-2xs text-ink-muted">{MESSAGES.settings.zdrHelp}</span>
           </span>
         </label>
 
@@ -520,6 +586,16 @@ export function SettingsTab({
         <div className="flex flex-wrap gap-2 pt-1">
           <button
             type="button"
+            disabled={checkingUpdate || installingUpdate}
+            onClick={handleCheckForUpdate}
+            className="rounded-md border border-line-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50"
+          >
+            {checkingUpdate
+              ? MESSAGES.settings.updater.checkingButton
+              : MESSAGES.settings.updater.checkButton}
+          </button>
+          <button
+            type="button"
             onClick={() => openLogFolder().catch(() => {})}
             className="rounded-md border border-line-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
           >
@@ -533,6 +609,53 @@ export function SettingsTab({
             {MESSAGES.settings.repoLinkButton}
           </button>
         </div>
+
+        {updateResult && (
+          <div
+            role="status"
+            className="space-y-2 rounded-md border border-line-strong bg-canvas px-3 py-2 text-xs text-ink"
+          >
+            {updateResult.available && updateResult.version ? (
+              <>
+                <p className="font-medium">
+                  {MESSAGES.settings.updater.available(updateResult.version)}
+                </p>
+                {updateResult.notes && (
+                  <p className="whitespace-pre-line text-ink-secondary">{updateResult.notes}</p>
+                )}
+                {installingUpdate ? (
+                  <p className="text-ink-secondary">
+                    {downloadFinished
+                      ? MESSAGES.settings.updater.installing
+                      : MESSAGES.settings.updater.downloading(downloadPct)}
+                  </p>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleInstallUpdate}
+                    className="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-accent-contrast transition hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    {MESSAGES.settings.updater.installButton}
+                  </button>
+                )}
+              </>
+            ) : (
+              <p className="text-ink-secondary">
+                {MESSAGES.settings.updater.upToDate(updateResult.currentVersion)}
+              </p>
+            )}
+          </div>
+        )}
+
+        {updateError && (
+          <div
+            role="alert"
+            className="space-y-1 rounded-md border border-status-error bg-canvas px-3 py-2 text-xs text-status-error"
+          >
+            <p className="font-medium">{updateError.headline}</p>
+            {updateError.detail && <p className="text-ink-secondary">{updateError.detail}</p>}
+          </div>
+        )}
       </section>
     </div>
   );

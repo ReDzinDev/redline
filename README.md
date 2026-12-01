@@ -12,7 +12,7 @@ Select text anywhere on Windows, press **`Ctrl+Alt+G`**, fix typos offline with 
 - **Instant offline English grammar checking (no API key required)** — powered by `harper-core` with distinct underline styles (wavy spelling, solid grammar, dotted style), one-click Apply, Fix all (`F`), Ignore, undo (`Ctrl+Z`), and American / British / Canadian / Australian / Indian English dialects.
 - **6 streaming AI actions via OpenRouter** — `1` Improve, `2` Fix grammar, `3` Shorten, `4` Clearer, `5` Tone (Professional / Friendly / Casual / Confident), and `6` Custom (remembers your last 5 instructions).
 - **Word-level Diff view (`D`)** — compare original vs. rewritten text before pasting. Complete-only accept rules ensure cut-off or failed streams never overwrite your selection.
-- **Main window (`Write`, `History`, `Settings`)** — longer scratchpad editor (up to 40,000 characters), last 20 rewrites & grammar fixes with expandable diffs and an off switch, and full settings including press-to-record global hotkey and optional start at login.
+- **Main window (`Write`, `History`, `Settings`)** — longer scratchpad editor (up to 40,000 characters), local daily / 7-day / 30-day AI spend & rewrite consumption tracker, last 20 rewrites & grammar fixes with expandable diffs and an off switch, and full settings including press-to-record global hotkey, optional Zero Data Retention (`zdr`) routing, manual signed in-app update check, and optional start at login.
 - **Lightweight by design** — lives quietly in the system tray; the hidden popup drops into WebView2 low-memory mode and the main window is destroyed when closed.
 
 ## Install & Build from Source
@@ -61,17 +61,18 @@ You can also enter any OpenRouter **Custom model ID** in Settings; Redline verif
 
 ## Privacy & Security
 
-**Redline's own code only talks to OpenRouter, and only when you run an AI action, test your key, or verify a custom model ID.** There is no telemetry, analytics, or update phone-home in Redline.
+**Redline's own code only talks to OpenRouter when you run an AI action, test your key, or verify a custom model ID — and only checks GitHub Releases when you explicitly click "Check for updates" in Settings › About.** There is no telemetry, analytics, or background update phone-home in Redline.
 
 How this is enforced — and the honest caveats:
 
 - **Webview lockdown:** Redline applies an explicit CSP (`default-src 'self'`, `connect-src ipc: http://ipc.localhost`), blocks all non-app navigation in Rust (`on_navigation`), and restricts external link opening strictly to fixed URLs (`repo`, OpenRouter keys/credits) from the main window only.
 - **No user text in logs:** Application logs (size-capped to ~1 MB × 2 files, accessible via **Settings › About › Open log folder**) record only timings, character counts, error codes, model IDs, and process names — never your text, prompts, AI results, or API keys.
-- **Provider training opt-out:** By default, Redline sends `provider: { data_collection: "deny" }` so OpenRouter excludes providers that retain and train on your text. (Note: `deny` excludes training/retention providers, which is distinct from strict Zero Data Retention.)
+- **Provider training opt-out & optional ZDR:** By default, Redline sends `provider: { data_collection: "deny" }` so OpenRouter excludes providers that retain and train on your text. You can also enable **Require Zero Data Retention (ZDR)** in Settings to add `zdr: true` (note: some models have fewer or no ZDR providers).
+- **Signed in-app updates (manual only):** Clicking **Check for updates** in **Settings › About** checks GitHub Releases over HTTPS and cryptographically verifies the installer's Minisign Ed25519 signature before launching the NSIS updater.
 - **WebView2 runtime caveat:** The Windows WebView2 runtime itself is managed by Microsoft and may contact Microsoft servers for runtime updates.
 - **Credential Manager threat model:** Storing your API key in Windows Credential Manager prevents accidental config-file leaks, but cannot protect secrets from malicious software already running under the same Windows user account.
 - **Cancelling in-flight requests:** Pressing `Esc` or closing the popup drops the HTTP connection immediately. OpenRouter stops billing cancelled requests on Anthropic and OpenAI providers, but upstream providers such as Google, Groq, and Mistral may still bill the in-flight request.
-- **Local history:** Saved locally in your Windows AppData folder (last 20 entries) and can be cleared or turned off completely in Settings.
+- **Local history & consumption stats:** Saved locally in your Windows AppData folder (last 20 entries + 90-day daily cost/request totals, zero text in `usage.json`) and can be cleared, reset, or turned off in Settings.
 
 To report a security issue privately, see [SECURITY.md](SECURITY.md).
 
@@ -93,9 +94,8 @@ To report a security issue privately, see [SECURITY.md](SECURITY.md).
 
 - Custom theme presets and expanded iconography
 - Personal dictionary and per-rule grammar toggles
-- Optional Zero Data Retention (`zdr`) provider filter
 - Additional direct providers (OpenAI, Groq, Gemini, Ollama, LM Studio) on the existing `ChatClient`
-- Signed Windows installer and auto-update channel
+- Authenticode-signed Windows installer (CI hook ready; awaiting code-signing certificate)
 - Secondary hotkey and multi-turn refinement chips
 
 ## Contributing

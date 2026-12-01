@@ -82,6 +82,8 @@ describe("formatApiError", () => {
       "settings_save_failed",
       "autostart_error",
       "history_error",
+      "usage_error",
+      "updater_error",
       "opener_error",
       "lint_failed",
     ];
@@ -90,5 +92,40 @@ describe("formatApiError", () => {
       expect(formatted.headline).not.toBe("Something went wrong.");
       expect(formatted.headline.length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("usage and key test formatters", () => {
+  it("formats zero, tiny, small, and dollar spend cleanly", () => {
+    expect(MESSAGES.usage.formatSpend(0)).toBe("$0.00");
+    expect(MESSAGES.usage.formatSpend(0.00003)).toBe("< $0.0001");
+    expect(MESSAGES.usage.formatSpend(0.0125)).toBe("$0.0125");
+    expect(MESSAGES.usage.formatSpend(1.5)).toBe("$1.50");
+    expect(MESSAGES.usage.formatRequests(1)).toBe("1 rewrite");
+    expect(MESSAGES.usage.formatRequests(4)).toBe("4 rewrites");
+  });
+
+  it("includes OpenRouter daily/weekly/monthly spend in key test output when present", () => {
+    const withUsage = MESSAGES.settings.formatKeyTestSuccess({
+      label: "dev-key",
+      limitRemaining: 0.45,
+      usageDaily: 0.0012,
+      usageWeekly: 0.005,
+      usageMonthly: 0.02,
+    });
+    expect(withUsage).toContain("dev-key");
+    expect(withUsage).toContain("$0.4500");
+    expect(withUsage).toContain("$0.0012 today");
+    expect(withUsage).toContain("$0.0050 week");
+    expect(withUsage).toContain("$0.0200 month");
+
+    const withoutUsage = MESSAGES.settings.formatKeyTestSuccess({
+      label: null,
+      limitRemaining: null,
+      usageDaily: null,
+      usageWeekly: null,
+      usageMonthly: null,
+    });
+    expect(withoutUsage).toBe("Key valid — no limit on this key");
   });
 });

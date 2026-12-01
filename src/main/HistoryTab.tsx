@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { DiffView } from "../components/DiffView";
-import { clearHistory, copyToClipboard, getHistory, type HistoryEntryDto } from "../lib/ipc";
+import {
+  clearHistory,
+  copyToClipboard,
+  getHistory,
+  getUsageSummary,
+  resetUsage,
+  type HistoryEntryDto,
+  type UsageSummaryDto,
+} from "../lib/ipc";
 import { MESSAGES } from "../lib/messages";
 import { formatCostUsd, formatSourceAppLabel } from "../lib/popupLogic";
 
@@ -16,18 +24,22 @@ export function HistoryTab({
   onHistoryCleared,
 }: HistoryTabProps) {
   const [entries, setEntries] = useState<HistoryEntryDto[]>([]);
+  const [usage, setUsage] = useState<UsageSummaryDto | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const loadEntries = useCallback(() => {
+  const loadData = useCallback(() => {
     getHistory()
       .then(setEntries)
+      .catch(() => {});
+    getUsageSummary()
+      .then(setUsage)
       .catch(() => {});
   }, []);
 
   useEffect(() => {
-    loadEntries();
-  }, [loadEntries]);
+    loadData();
+  }, [loadData]);
 
   async function handleClear() {
     try {
@@ -40,6 +52,15 @@ export function HistoryTab({
     }
   }
 
+  async function handleResetUsage() {
+    try {
+      const next = await resetUsage();
+      setUsage(next);
+    } catch {
+      // Ignore reset error
+    }
+  }
+
   async function handleCopy(key: string, value: string) {
     try {
       await copyToClipboard(value);
@@ -49,8 +70,56 @@ export function HistoryTab({
     }
   }
 
+  const hasUsageData =
+    usage !== null &&
+    (usage.today.requests > 0 ||
+      usage.last7Days.requests > 0 ||
+      usage.last30Days.requests > 0 ||
+      usage.recoveredFromCorrupt);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {usage && (
+        <section className="space-y-2 rounded-lg border border-line bg-elevated p-3 shadow-card">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold text-ink">{MESSAGES.usage.title}</h2>
+            {hasUsageData && (
+              <button
+                type="button"
+                onClick={handleResetUsage}
+                className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink-secondary transition hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                {MESSAGES.usage.resetButton}
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { label: MESSAGES.usage.today, period: usage.today },
+                { label: MESSAGES.usage.last7Days, period: usage.last7Days },
+                { label: MESSAGES.usage.last30Days, period: usage.last30Days },
+              ] as const
+            ).map(({ label, period }) => (
+              <div key={label} className="rounded-md border border-line bg-canvas px-2.5 py-2">
+                <p className="text-2xs text-ink-muted">{label}</p>
+                <p className="mt-0.5 text-sm font-semibold text-ink tabular-nums">
+                  {MESSAGES.usage.formatSpend(period.costUsd)}
+                </p>
+                <p className="text-2xs text-ink-secondary tabular-nums">
+                  {MESSAGES.usage.formatRequests(period.requests)}
+                </p>
+              </div>
+            ))}
+          </div>
+          {usage.recoveredFromCorrupt && (
+            <p role="status" className="text-2xs text-ink-muted">
+              {MESSAGES.usage.recoveredNotice}
+            </p>
+          )}
+        </section>
+      )}
+
       {!historyEnabled && (
         <div
           role="status"

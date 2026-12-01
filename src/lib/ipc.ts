@@ -19,6 +19,8 @@ export type ErrorCode =
   | "autostart_error"
   | "opener_error"
   | "history_error"
+  | "usage_error"
+  | "updater_error"
   | "ai_no_key"
   | "ai_bad_request"
   | "ai_unauthorized"
@@ -56,6 +58,7 @@ export interface SettingsDto {
   model: string;
   customModelId: string | null;
   denyDataCollection: boolean;
+  requireZdr: boolean;
   historyEnabled: boolean;
   autoRunAction: string | null;
   dialect: string;
@@ -74,7 +77,35 @@ export interface ModelOptionDto {
 export interface KeyTestResultDto {
   label: string | null;
   limitRemaining: number | null;
+  usageDaily: number | null;
+  usageWeekly: number | null;
+  usageMonthly: number | null;
 }
+
+export interface UsagePeriodDto {
+  requests: number;
+  costUsd: number;
+}
+
+export interface UsageSummaryDto {
+  today: UsagePeriodDto;
+  last7Days: UsagePeriodDto;
+  last30Days: UsagePeriodDto;
+  recoveredFromCorrupt: boolean;
+}
+
+export interface UpdateCheckDto {
+  available: boolean;
+  currentVersion: string;
+  version: string | null;
+  notes: string | null;
+  pubDate: string | null;
+}
+
+export type UpdateDownloadEvent =
+  | { event: "started"; totalBytes: number | null }
+  | { event: "progress"; downloadedBytes: number; totalBytes: number | null }
+  | { event: "finished" };
 
 export interface HistoryEntryDto {
   id: string;
@@ -209,8 +240,11 @@ export function saveCustomModel(customModelId: string | null): Promise<SettingsD
   return invoke<SettingsDto>("save_custom_model", { customModelId });
 }
 
-export function savePrivacy(denyDataCollection: boolean): Promise<SettingsDto> {
-  return invoke<SettingsDto>("save_privacy", { denyDataCollection });
+export function savePrivacy(
+  denyDataCollection: boolean,
+  requireZdr: boolean,
+): Promise<SettingsDto> {
+  return invoke<SettingsDto>("save_privacy", { denyDataCollection, requireZdr });
 }
 
 export function saveDialect(dialect: string): Promise<SettingsDto> {
@@ -243,6 +277,24 @@ export function getHistory(): Promise<HistoryEntryDto[]> {
 
 export function clearHistory(): Promise<void> {
   return invoke<void>("clear_history");
+}
+
+export function getUsageSummary(): Promise<UsageSummaryDto> {
+  return invoke<UsageSummaryDto>("get_usage_summary");
+}
+
+export function resetUsage(): Promise<UsageSummaryDto> {
+  return invoke<UsageSummaryDto>("reset_usage");
+}
+
+export function checkForUpdate(): Promise<UpdateCheckDto> {
+  return invoke<UpdateCheckDto>("check_for_update");
+}
+
+export function installUpdate(onProgress: (event: UpdateDownloadEvent) => void): Promise<void> {
+  const channel = new Channel<UpdateDownloadEvent>();
+  channel.onmessage = onProgress;
+  return invoke<void>("install_update", { onProgress: channel });
 }
 
 export function recordHistoryEntry(entry: {
