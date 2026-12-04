@@ -1,6 +1,6 @@
 [package]
 name = "redline"
-version = "0.2.0"
+version = "0.2.1"
 description = "Lightweight Windows writing assistant for inline grammar checks and AI rewrites"
 authors = ["Redline Contributors"]
 license = "MIT"
