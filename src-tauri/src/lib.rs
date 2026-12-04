@@ -195,7 +195,7 @@ fn on_hotkey_pressed(app: &AppHandle) {
     // session, or close cleanly if it was just showing an error/notice with no active capture.
     if state.popup_visible.load(Ordering::SeqCst) || windows_mgr::is_popup_hwnd_visible(app) {
         if state.has_active_capture() && !state.popup_capturing.load(Ordering::SeqCst) {
-            windows_mgr::minimize_popup(app);
+            windows_mgr::minimize_popup(app, true);
             return;
         }
         cancel_inflight(&state, WINDOW_POPUP);

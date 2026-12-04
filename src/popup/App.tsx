@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { ActionBar } from "../components/ActionBar";
 import { LintCardList } from "../components/LintCardList";
 import { ResultPanel, type ResultState } from "../components/ResultPanel";
@@ -511,17 +517,56 @@ export function PopupApp() {
           : MESSAGES.popup.hints.close;
 
   const appLabel = formatSourceAppLabel(sourceApp);
+  const canDragPopup = phase !== "capturing";
+  const canMinimizePopup = phase === "ready" && !fallbackNotice;
+
+  const handleHeaderMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLElement>) => {
+      if (!canDragPopup || e.button !== 0 || e.detail > 1) return;
+      if ((e.target as HTMLElement | null)?.closest("button")) return;
+      // Preserve focus on active inputs (e.g. Custom instruction field) while dragging.
+      e.preventDefault();
+
+      const startX = e.screenX;
+      const startY = e.screenY;
+
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+      };
+
+      // Require a 3px pointer move before starting OS drag so quick clicks/taps never leave
+      // tao's internal `dragging` flag wedged if mouseup happens before WM_NCLBUTTONDOWN.
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        if ((moveEvent.buttons & 1) === 0) {
+          cleanup();
+          return;
+        }
+        if (
+          Math.abs(moveEvent.screenX - startX) >= 3 ||
+          Math.abs(moveEvent.screenY - startY) >= 3
+        ) {
+          cleanup();
+          startPopupDrag().catch(() => {});
+        }
+      };
+
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    [canDragPopup],
+  );
 
   return (
     <main className="flex h-full flex-col gap-2.5 border border-line bg-canvas p-3 text-ink select-none">
       <header
-        title={MESSAGES.popup.dragTitle}
-        onMouseDown={(e) => {
-          if (e.button !== 0) return;
-          if ((e.target as HTMLElement | null)?.closest("button")) return;
-          startPopupDrag().catch(() => {});
-        }}
-        className="flex cursor-grab items-center justify-between gap-2 border-b border-line pb-2 active:cursor-grabbing"
+        title={canDragPopup ? MESSAGES.popup.dragTitle : undefined}
+        onMouseDown={handleHeaderMouseDown}
+        className={`flex items-center justify-between gap-2 border-b border-line pb-2 ${
+          canDragPopup ? "cursor-grab active:cursor-grabbing" : ""
+        }`}
       >
         <div className="flex min-w-0 items-center gap-2">
           <span aria-hidden="true" className="h-3 w-1 shrink-0 rounded-full bg-accent" />
@@ -530,7 +575,7 @@ export function PopupApp() {
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
-          {phase === "ready" && (
+          {canMinimizePopup && (
             <button
               type="button"
               aria-label={MESSAGES.popup.minimizeLabel}

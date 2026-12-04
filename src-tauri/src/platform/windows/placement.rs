@@ -1,15 +1,18 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, SC_MINIMIZE, SW_HIDE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
+    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    WM_SYSCOMMAND,
 };
 
 const CURSOR_OFFSET_LOGICAL: f64 = 12.0;
@@ -178,6 +181,10 @@ pub fn window_rect_and_work_area(hwnd_raw: isize) -> Option<(RECT, MonitorWorkAr
         return None;
     }
     let hwnd = HWND(hwnd_raw as *mut c_void);
+    // Never read `GetWindowRect` on an iconic window (Windows returns `(-32000, -32000)`).
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return None;
+    }
     let mut rect = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
     let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -258,6 +265,97 @@ pub fn is_window_visible(hwnd_raw: isize) -> bool {
     }
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+/// Returns true if the popup HWND is currently minimized (iconic) according to Windows.
+pub fn is_window_minimized(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// Returns true if the given HWND is currently the OS foreground window.
+pub fn is_foreground_window(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Returns true if the current OS foreground window is the Windows taskbar or a native popup
+/// menu (e.g. taskbar button click or right-click context menu), so blur-minimize won't fight
+/// Explorer's own taskbar toggle or menu.
+pub fn is_foreground_taskbar() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(fg, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        class.as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "#32768"
+    )
+}
+
+/// Minimizes the popup without activating it or disturbing whichever window the user just clicked,
+/// avoiding `tao::Window::set_minimized`'s trailing `SW_SHOW` that flashes the taskbar orange.
+pub fn minimize_window_no_activate(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    }
+}
+
+/// Minimizes the popup via native `WM_SYSCOMMAND(SC_MINIMIZE)` for user-initiated minimizes
+/// (`−` button or hotkey), cleanly yielding focus to the next top-level window and syncing `tao`.
+pub fn minimize_window_syscommand(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SYSCOMMAND,
+            Some(WPARAM(SC_MINIMIZE as usize)),
+            Some(LPARAM(0)),
+        );
+    }
+}
+
+/// Clears iconic or maximized placement on an already-hidden HWND without calling `SW_RESTORE`
+/// (which would visibly flash the window on screen and steal focus).
+pub fn reset_hidden_window_placement(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetWindowPlacement(hwnd, &mut wp).is_ok()
+            && (IsIconic(hwnd).as_bool()
+                || IsZoomed(hwnd).as_bool()
+                || wp.showCmd == SW_SHOWMINIMIZED.0 as u32
+                || wp.showCmd == SW_SHOWMAXIMIZED.0 as u32)
+        {
+            wp.showCmd = SW_HIDE.0 as u32;
+            let _ = SetWindowPlacement(hwnd, &wp);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -923,9 +923,19 @@ pub fn resize_popup(
 }
 
 #[tauri::command]
-pub fn minimize_popup(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), ApiErrorDto> {
+pub fn minimize_popup(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
-    windows_mgr::minimize_popup(&app);
+    if !state.popup_visible.load(Ordering::SeqCst)
+        || state.popup_capturing.load(Ordering::SeqCst)
+        || !state.has_active_capture()
+    {
+        return Ok(());
+    }
+    windows_mgr::minimize_popup(&app, true);
     Ok(())
 }
 
@@ -935,6 +945,12 @@ pub fn start_popup_drag(
     state: State<'_, AppState>,
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
+    if !state.popup_visible.load(Ordering::SeqCst)
+        || state.popup_capturing.load(Ordering::SeqCst)
+        || state.popup_minimized.load(Ordering::SeqCst)
+    {
+        return Ok(());
+    }
     *state
         .popup_activated_at
         .lock()

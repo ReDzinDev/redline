@@ -96,6 +96,7 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
         .shadow(true)
         .always_on_top(true)
         .skip_taskbar(true)
+        .maximizable(false)
         .resizable(true)
         .inner_size(POPUP_WIDTH_LOGICAL, POPUP_COMPACT_HEIGHT_LOGICAL)
         .min_inner_size(POPUP_MIN_WIDTH_LOGICAL, POPUP_MIN_HEIGHT_LOGICAL)
@@ -128,29 +129,59 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
             hide_popup(&app_handle);
         }
         WindowEvent::Focused(false) => {
-            let state = app_handle.state::<AppState>();
-            if state.should_minimize_on_blur() {
-                if state.has_active_capture() {
-                    minimize_popup(&app_handle);
-                } else {
-                    crate::cancel_inflight(&state, WINDOW_POPUP);
-                    hide_popup(&app_handle);
-                }
+            // Ignore internal WebView2 child-HWND / drag / border-resize focus shifts when our
+            // popup HWND is still the OS foreground window.
+            if is_popup_foreground(&app_handle) {
+                return;
             }
+            let state = app_handle.state::<AppState>();
+            if !state.should_minimize_on_blur() {
+                return;
+            }
+            // Brief debounce so clicking or right-clicking Redline's taskbar button completes
+            // natively in Explorer without fighting a premature blur-minimize.
+            let blur_app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(75));
+                })
+                .await;
+                let check_app = blur_app.clone();
+                let _ = blur_app.run_on_main_thread(move || {
+                    let st = check_app.state::<AppState>();
+                    if !st.should_minimize_on_blur()
+                        || is_popup_foreground(&check_app)
+                        || is_popup_minimized(&check_app)
+                        || placement::is_foreground_taskbar()
+                    {
+                        return;
+                    }
+                    if st.has_active_capture() {
+                        minimize_popup(&check_app, false);
+                    } else {
+                        crate::cancel_inflight(&st, WINDOW_POPUP);
+                        hide_popup(&check_app);
+                    }
+                });
+            });
         }
         WindowEvent::Focused(true) => {
+            if is_popup_minimized(&app_handle) {
+                return;
+            }
             let state = app_handle.state::<AppState>();
-            if state.popup_minimized.swap(false, Ordering::SeqCst) {
+            let was_minimized = state.popup_minimized.swap(false, Ordering::SeqCst);
+            let pending_expand = state
+                .popup_pending_expand
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if was_minimized || pending_expand.is_some() {
                 state.popup_visible.store(true, Ordering::SeqCst);
                 *state
                     .popup_activated_at
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
-                let pending_expand = state
-                    .popup_pending_expand
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
                 let focus_app = app_handle.clone();
                 let _ = app_handle.run_on_main_thread(move || {
                     if let Some(win) = focus_app.get_webview_window(WINDOW_POPUP) {
@@ -161,6 +192,40 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
                         let _ = resize_popup(&focus_app, expanded);
                     }
                 });
+            }
+        }
+        WindowEvent::Resized(size) => {
+            let state = app_handle.state::<AppState>();
+            if size.width == 0 && size.height == 0 {
+                if is_popup_minimized(&app_handle) {
+                    state.popup_minimized.store(true, Ordering::SeqCst);
+                    state.popup_visible.store(false, Ordering::SeqCst);
+                    state.popup_capturing.store(false, Ordering::SeqCst);
+                }
+            } else if !is_popup_minimized(&app_handle) {
+                let was_minimized = state.popup_minimized.swap(false, Ordering::SeqCst);
+                let pending_expand = state
+                    .popup_pending_expand
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if was_minimized || pending_expand.is_some() {
+                    state.popup_visible.store(true, Ordering::SeqCst);
+                    *state
+                        .popup_activated_at
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                    let restore_app = app_handle.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        if let Some(win) = restore_app.get_webview_window(WINDOW_POPUP) {
+                            set_popup_webview_state(&win, true);
+                            focus_popup_webview(&win);
+                        }
+                        if let Some(expanded) = pending_expand {
+                            let _ = resize_popup(&restore_app, expanded);
+                        }
+                    });
+                }
             }
         }
         _ => {}
@@ -260,17 +325,35 @@ pub fn is_popup_hwnd_visible(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns true if the popup window is currently minimized to the taskbar.
+/// Returns true if the popup window is currently minimized (iconic) at the OS level.
 pub fn is_popup_minimized(app: &AppHandle) -> bool {
     let Some(window) = app.get_webview_window(WINDOW_POPUP) else {
         return false;
     };
-    window.is_minimized().unwrap_or(false)
+    window
+        .hwnd()
+        .map(|h| placement::is_window_minimized(h.0 as isize))
+        .unwrap_or(false)
+}
+
+/// Returns true if the popup HWND is currently the OS foreground window.
+pub fn is_popup_foreground(app: &AppHandle) -> bool {
+    let Some(window) = app.get_webview_window(WINDOW_POPUP) else {
+        return false;
+    };
+    window
+        .hwnd()
+        .map(|h| placement::is_foreground_window(h.0 as isize))
+        .unwrap_or(false)
 }
 
 /// Minimizes the popup to the taskbar without cancelling in-flight AI work or clearing capture
 /// state, so the user can inspect underlying text and restore their progress later.
-pub fn minimize_popup(app: &AppHandle) {
+///
+/// Uses Win32 `WM_SYSCOMMAND(SC_MINIMIZE)` when user-initiated (`yield_focus = true`, so focus
+/// cleanly yields to the underlying app) or `ShowWindow(SW_SHOWMINNOACTIVE)` on blur (`false`,
+/// avoiding `tao::Window::minimize`'s trailing `SW_SHOW` that flashes the taskbar orange).
+pub fn minimize_popup(app: &AppHandle, yield_focus: bool) {
     let state = app.state::<AppState>();
     state.popup_minimized.store(true, Ordering::SeqCst);
     state.popup_visible.store(false, Ordering::SeqCst);
@@ -280,7 +363,13 @@ pub fn minimize_popup(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
             let _ = window.set_skip_taskbar(false);
-            let _ = window.minimize();
+            if let Ok(hwnd) = window.hwnd() {
+                if yield_focus {
+                    placement::minimize_window_syscommand(hwnd.0 as isize);
+                } else {
+                    placement::minimize_window_no_activate(hwnd.0 as isize);
+                }
+            }
         }
     });
 }
@@ -338,6 +427,7 @@ pub fn show_popup_for_capture(app: &AppHandle) -> tauri::Result<()> {
 
     if let (Ok(hwnd), Some((cx, cy, work))) = (window.hwnd(), placement::cursor_monitor_work_area())
     {
+        placement::reset_hidden_window_placement(hwnd.0 as isize);
         let rect = placement::compute_popup_rect(
             cx,
             cy,
@@ -347,8 +437,12 @@ pub fn show_popup_for_capture(app: &AppHandle) -> tauri::Result<()> {
             POPUP_EXPANDED_HEIGHT_LOGICAL,
         );
         placement::show_window_no_activate(hwnd.0 as isize, rect);
+        // Remove the taskbar button right after SWP_SHOWWINDOW so `"Capturing…"` never flickers
+        // a taskbar icon before capture succeeds.
+        let _ = window.set_skip_taskbar(true);
     } else {
         window.show()?;
+        let _ = window.set_skip_taskbar(true);
     }
 
     Ok(())
@@ -370,9 +464,11 @@ pub fn activate_popup_after_capture(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
             set_popup_webview_state(&window, true);
-            let _ = window.set_skip_taskbar(!show_in_taskbar);
             let _ = window.unminimize();
             let _ = window.show();
+            // Always update taskbar visibility AFTER `window.show()` because `tao`'s `SW_SHOW`
+            // re-adds `WS_EX_APPWINDOW` tabs if `DeleteTab` ran while hidden.
+            let _ = window.set_skip_taskbar(!show_in_taskbar);
             let _ = window.set_focus();
             if let Ok(hwnd) = window.hwnd() {
                 placement::force_activate_window(hwnd.0 as isize);
@@ -397,9 +493,11 @@ pub fn reshow_popup_for_notice(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
             set_popup_webview_state(&window, true);
-            let _ = window.set_skip_taskbar(!show_in_taskbar);
             let _ = window.unminimize();
             let _ = window.show();
+            // Always update taskbar visibility AFTER `window.show()` because `tao`'s `SW_SHOW`
+            // re-adds `WS_EX_APPWINDOW` tabs if `DeleteTab` ran while hidden.
+            let _ = window.set_skip_taskbar(!show_in_taskbar);
             let _ = window.set_focus();
             if let Ok(hwnd) = window.hwnd() {
                 placement::force_activate_window(hwnd.0 as isize);
@@ -417,7 +515,7 @@ pub fn resize_popup(app: &AppHandle, expanded: bool) -> tauri::Result<()> {
     };
 
     let state = app.state::<AppState>();
-    if state.popup_minimized.load(Ordering::SeqCst) || window.is_minimized().unwrap_or(false) {
+    if state.popup_minimized.load(Ordering::SeqCst) || is_popup_minimized(app) {
         *state
             .popup_pending_expand
             .lock()
@@ -437,11 +535,8 @@ pub fn resize_popup(app: &AppHandle, expanded: bool) -> tauri::Result<()> {
         let scale = work.scale_factor.max(0.5);
         let current_w_logical = f64::from(current_rect.right - current_rect.left) / scale;
         let current_h_logical = f64::from(current_rect.bottom - current_rect.top) / scale;
-        let next_w = if expanded {
-            POPUP_WIDTH_LOGICAL.max(current_w_logical)
-        } else {
-            POPUP_WIDTH_LOGICAL
-        };
+        // Preserve any wider manual width the user dragged to across compact/expanded toggles.
+        let next_w = POPUP_WIDTH_LOGICAL.max(current_w_logical);
         let next_h = if expanded {
             target_h.max(current_h_logical)
         } else {
@@ -508,15 +603,16 @@ pub async fn hide_popup_and_wait(app: &AppHandle) {
 
 fn hide_popup_on_main_thread(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW_POPUP) {
-        if window.is_minimized().unwrap_or(false) {
-            let _ = window.unminimize();
-        }
-        let _ = window.set_skip_taskbar(true);
+        // Hide FIRST so closing a minimized popup never calls `SW_RESTORE` or flashes on screen.
         if let Ok(hwnd) = window.hwnd() {
             placement::hide_window_immediately(hwnd.0 as isize);
         }
         let _ = window.hide();
         set_popup_webview_state(&window, false);
+        let _ = window.set_skip_taskbar(true);
+        if let Ok(hwnd) = window.hwnd() {
+            placement::reset_hidden_window_placement(hwnd.0 as isize);
+        }
     }
 }
 
