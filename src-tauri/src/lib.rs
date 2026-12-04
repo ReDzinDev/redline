@@ -50,6 +50,8 @@ pub struct AppState {
     pub hotkey_paused: AtomicBool,
     pub popup_visible: AtomicBool,
     pub popup_capturing: AtomicBool,
+    pub popup_minimized: AtomicBool,
+    pub popup_pending_expand: Mutex<Option<bool>>,
     pub popup_activated_at: Mutex<Option<Instant>>,
     pub session_counter: AtomicU64,
     pub active_capture: Mutex<Option<ActiveCapture>>,
@@ -68,19 +70,39 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn should_dismiss_on_blur(&self) -> bool {
-        if !self.popup_visible.load(Ordering::SeqCst) || self.popup_capturing.load(Ordering::SeqCst)
-        {
-            return false;
-        }
+    pub fn should_minimize_on_blur(&self) -> bool {
         let activated = *self
             .popup_activated_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match activated {
-            Some(at) => at.elapsed() >= BLUR_DISMISS_GRACE,
-            None => true,
-        }
+        should_handle_popup_blur(
+            self.popup_visible.load(Ordering::SeqCst),
+            self.popup_capturing.load(Ordering::SeqCst),
+            self.popup_minimized.load(Ordering::SeqCst),
+            activated.map(|at| at.elapsed()),
+        )
+    }
+
+    pub fn has_active_capture(&self) -> bool {
+        self.active_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+pub(crate) fn should_handle_popup_blur(
+    visible: bool,
+    capturing: bool,
+    minimized: bool,
+    elapsed_since_activation: Option<Duration>,
+) -> bool {
+    if !visible || capturing || minimized {
+        return false;
+    }
+    match elapsed_since_activation {
+        Some(elapsed) => elapsed >= BLUR_DISMISS_GRACE,
+        None => true,
     }
 }
 
@@ -163,8 +185,19 @@ fn on_hotkey_pressed(app: &AppHandle) {
         return;
     }
 
-    // Toggle closed if the popup is already visible (check both state and OS window visibility).
+    // If the popup is minimized with progress, pressing the hotkey restores it cleanly.
+    if state.popup_minimized.load(Ordering::SeqCst) || windows_mgr::is_popup_minimized(app) {
+        windows_mgr::restore_popup(app);
+        return;
+    }
+
+    // If the popup is already visible: minimize (preserving progress) when there is an active
+    // session, or close cleanly if it was just showing an error/notice with no active capture.
     if state.popup_visible.load(Ordering::SeqCst) || windows_mgr::is_popup_hwnd_visible(app) {
+        if state.has_active_capture() && !state.popup_capturing.load(Ordering::SeqCst) {
+            windows_mgr::minimize_popup(app);
+            return;
+        }
         cancel_inflight(&state, WINDOW_POPUP);
         windows_mgr::hide_popup(app);
         let active = state
@@ -389,6 +422,8 @@ pub fn run() {
             commands::rewrite_text,
             commands::cancel_rewrite,
             commands::resize_popup,
+            commands::minimize_popup,
+            commands::start_popup_drag,
             commands::accept_popup_result,
             commands::dismiss_popup,
             commands::copy_to_clipboard,
@@ -440,6 +475,8 @@ pub fn run() {
                 hotkey_paused: AtomicBool::new(false),
                 popup_visible: AtomicBool::new(false),
                 popup_capturing: AtomicBool::new(false),
+                popup_minimized: AtomicBool::new(false),
+                popup_pending_expand: Mutex::new(None),
                 popup_activated_at: Mutex::new(None),
                 session_counter: AtomicU64::new(0),
                 active_capture: Mutex::new(None),
@@ -496,5 +533,25 @@ mod tests {
         assert!(validate_hotkey_shortcut("A").is_err());
         assert!(validate_hotkey_shortcut("Enter").is_err());
         assert!(validate_hotkey_shortcut("Ctrl+NotARealKeyName").is_err());
+    }
+
+    #[test]
+    fn blur_guard_skips_when_hidden_capturing_minimized_or_in_grace_period() {
+        assert!(!should_handle_popup_blur(false, false, false, None));
+        assert!(!should_handle_popup_blur(true, true, false, None));
+        assert!(!should_handle_popup_blur(true, false, true, None));
+        assert!(!should_handle_popup_blur(
+            true,
+            false,
+            false,
+            Some(Duration::from_millis(100))
+        ));
+        assert!(should_handle_popup_blur(
+            true,
+            false,
+            false,
+            Some(BLUR_DISMISS_GRACE)
+        ));
+        assert!(should_handle_popup_blur(true, false, false, None));
     }
 }

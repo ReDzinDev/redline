@@ -129,13 +129,38 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
         }
         WindowEvent::Focused(false) => {
             let state = app_handle.state::<AppState>();
-            if state.should_dismiss_on_blur() {
-                crate::cancel_inflight(&state, WINDOW_POPUP);
-                hide_popup(&app_handle);
+            if state.should_minimize_on_blur() {
+                if state.has_active_capture() {
+                    minimize_popup(&app_handle);
+                } else {
+                    crate::cancel_inflight(&state, WINDOW_POPUP);
+                    hide_popup(&app_handle);
+                }
+            }
+        }
+        WindowEvent::Focused(true) => {
+            let state = app_handle.state::<AppState>();
+            if state.popup_minimized.swap(false, Ordering::SeqCst) {
+                state.popup_visible.store(true, Ordering::SeqCst);
                 *state
-                    .active_capture
+                    .popup_activated_at
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                let pending_expand = state
+                    .popup_pending_expand
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let focus_app = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    if let Some(win) = focus_app.get_webview_window(WINDOW_POPUP) {
+                        set_popup_webview_state(&win, true);
+                        focus_popup_webview(&win);
+                    }
+                    if let Some(expanded) = pending_expand {
+                        let _ = resize_popup(&focus_app, expanded);
+                    }
+                });
             }
         }
         _ => {}
@@ -235,6 +260,65 @@ pub fn is_popup_hwnd_visible(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns true if the popup window is currently minimized to the taskbar.
+pub fn is_popup_minimized(app: &AppHandle) -> bool {
+    let Some(window) = app.get_webview_window(WINDOW_POPUP) else {
+        return false;
+    };
+    window.is_minimized().unwrap_or(false)
+}
+
+/// Minimizes the popup to the taskbar without cancelling in-flight AI work or clearing capture
+/// state, so the user can inspect underlying text and restore their progress later.
+pub fn minimize_popup(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.popup_minimized.store(true, Ordering::SeqCst);
+    state.popup_visible.store(false, Ordering::SeqCst);
+    state.popup_capturing.store(false, Ordering::SeqCst);
+
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
+            let _ = window.set_skip_taskbar(false);
+            let _ = window.minimize();
+        }
+    });
+}
+
+/// Restores a minimized popup back to the foreground with all in-progress state preserved.
+pub fn restore_popup(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.popup_minimized.store(false, Ordering::SeqCst);
+    state.popup_visible.store(true, Ordering::SeqCst);
+    state.popup_capturing.store(false, Ordering::SeqCst);
+    *state
+        .popup_activated_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    let pending_expand = state
+        .popup_pending_expand
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
+            set_popup_webview_state(&window, true);
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            if let Ok(hwnd) = window.hwnd() {
+                placement::force_activate_window(hwnd.0 as isize);
+            }
+            focus_popup_webview(&window);
+        }
+        if let Some(expanded) = pending_expand {
+            let _ = resize_popup(&app_handle, expanded);
+        }
+    });
+}
+
 /// Positions the popup at the cursor (DPI-aware, clamped to monitor work area) and shows it
 /// WITHOUT activating it so the target app keeps focus during UIA/Ctrl+C capture.
 pub fn show_popup_for_capture(app: &AppHandle) -> tauri::Result<()> {
@@ -243,8 +327,13 @@ pub fn show_popup_for_capture(app: &AppHandle) -> tauri::Result<()> {
     };
 
     let state = app.state::<AppState>();
+    state.popup_minimized.store(false, Ordering::SeqCst);
     state.popup_visible.store(true, Ordering::SeqCst);
     state.popup_capturing.store(true, Ordering::SeqCst);
+    *state
+        .popup_pending_expand
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     set_popup_webview_state(&window, true);
 
     if let (Ok(hwnd), Some((cx, cy, work))) = (window.hwnd(), placement::cursor_monitor_work_area())
@@ -276,10 +365,13 @@ pub fn activate_popup_after_capture(app: &AppHandle) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
     state.popup_capturing.store(false, Ordering::SeqCst);
 
+    let show_in_taskbar = state.has_active_capture();
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
             set_popup_webview_state(&window, true);
+            let _ = window.set_skip_taskbar(!show_in_taskbar);
+            let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
             if let Ok(hwnd) = window.hwnd() {
@@ -300,10 +392,13 @@ pub fn reshow_popup_for_notice(app: &AppHandle) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
 
+    let show_in_taskbar = state.has_active_capture();
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
             set_popup_webview_state(&window, true);
+            let _ = window.set_skip_taskbar(!show_in_taskbar);
+            let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
             if let Ok(hwnd) = window.hwnd() {
@@ -320,6 +415,15 @@ pub fn resize_popup(app: &AppHandle, expanded: bool) -> tauri::Result<()> {
     let Some(window) = app.get_webview_window(WINDOW_POPUP) else {
         return Ok(());
     };
+
+    let state = app.state::<AppState>();
+    if state.popup_minimized.load(Ordering::SeqCst) || window.is_minimized().unwrap_or(false) {
+        *state
+            .popup_pending_expand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(expanded);
+        return Ok(());
+    }
 
     let target_h = if expanded {
         POPUP_EXPANDED_HEIGHT_LOGICAL
@@ -362,6 +466,11 @@ pub fn hide_popup(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.popup_visible.store(false, Ordering::SeqCst);
     state.popup_capturing.store(false, Ordering::SeqCst);
+    state.popup_minimized.store(false, Ordering::SeqCst);
+    *state
+        .popup_pending_expand
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -375,6 +484,11 @@ pub async fn hide_popup_and_wait(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.popup_visible.store(false, Ordering::SeqCst);
     state.popup_capturing.store(false, Ordering::SeqCst);
+    state.popup_minimized.store(false, Ordering::SeqCst);
+    *state
+        .popup_pending_expand
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
     let (tx, rx) = std::sync::mpsc::channel();
     let app_handle = app.clone();
@@ -394,6 +508,10 @@ pub async fn hide_popup_and_wait(app: &AppHandle) {
 
 fn hide_popup_on_main_thread(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW_POPUP) {
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        let _ = window.set_skip_taskbar(true);
         if let Ok(hwnd) = window.hwnd() {
             placement::hide_window_immediately(hwnd.0 as isize);
         }

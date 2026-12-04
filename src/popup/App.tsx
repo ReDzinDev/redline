@@ -21,10 +21,12 @@ import {
   isApiError,
   lintText,
   listenPopupSession,
+  minimizePopup,
   openInEditor,
   openSettings,
   resizePopup,
   rewriteText,
+  startPopupDrag,
   type AcceptHistoryMetaDto,
   type ActionKind,
   type ActionRequestDto,
@@ -512,24 +514,50 @@ export function PopupApp() {
 
   return (
     <main className="flex h-full flex-col gap-2.5 border border-line bg-canvas p-3 text-ink select-none">
-      <header className="flex items-center justify-between gap-2 border-b border-line pb-2">
+      <header
+        title={MESSAGES.popup.dragTitle}
+        onMouseDown={(e) => {
+          if (e.button !== 0) return;
+          if ((e.target as HTMLElement | null)?.closest("button")) return;
+          startPopupDrag().catch(() => {});
+        }}
+        className="flex cursor-grab items-center justify-between gap-2 border-b border-line pb-2 active:cursor-grabbing"
+      >
         <div className="flex min-w-0 items-center gap-2">
           <span aria-hidden="true" className="h-3 w-1 shrink-0 rounded-full bg-accent" />
           <span className="truncate text-xs font-semibold tracking-tight text-ink">
             {MESSAGES.popup.headerFrom(appLabel)}
           </span>
         </div>
-        <button
-          type="button"
-          aria-label={MESSAGES.popup.closeLabel}
-          onClick={() => {
-            cancelRewrite().catch(() => {});
-            dismissPopup(true).catch(() => {});
-          }}
-          className="rounded-sm px-1.5 py-0.5 text-xs text-ink-muted transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
-        >
-          ×
-        </button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {phase === "ready" && (
+            <button
+              type="button"
+              aria-label={MESSAGES.popup.minimizeLabel}
+              title={MESSAGES.popup.minimizeTitle}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => {
+                minimizePopup().catch(() => {});
+              }}
+              className="rounded-sm px-1.5 py-0.5 text-xs text-ink-muted transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              −
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={MESSAGES.popup.closeLabel}
+            title={MESSAGES.popup.closeTitle}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={() => {
+              cancelRewrite().catch(() => {});
+              dismissPopup(true).catch(() => {});
+            }}
+            className="rounded-sm px-1.5 py-0.5 text-xs text-ink-muted transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            ×
+          </button>
+        </div>
       </header>
 
       {phase === "capturing" && (

@@ -923,6 +923,28 @@ pub fn resize_popup(
 }
 
 #[tauri::command]
+pub fn minimize_popup(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), ApiErrorDto> {
+    require_window(&window, WINDOW_POPUP)?;
+    windows_mgr::minimize_popup(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn start_popup_drag(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), ApiErrorDto> {
+    require_window(&window, WINDOW_POPUP)?;
+    *state
+        .popup_activated_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    window
+        .start_dragging()
+        .map_err(|err| ApiErrorDto::new("window_error", Some(err.to_string())))
+}
+
+#[tauri::command]
 pub async fn accept_popup_result(
     app: AppHandle,
     window: tauri::WebviewWindow,

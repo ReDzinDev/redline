@@ -111,7 +111,11 @@ export const MESSAGES = {
   popup: {
     capturing: "Capturing…",
     headerFrom: (appLabel: string) => (appLabel ? `Redline · from ${appLabel}` : "Redline"),
+    dragTitle: "Drag to move",
+    minimizeLabel: "Minimize",
+    minimizeTitle: "Minimize (keep progress)",
     closeLabel: "Close",
+    closeTitle: "Close and discard (Esc)",
     openInEditor: "Open in editor",
     openSettings: "Open Settings",
     tryAnotherModel: "Try another model",

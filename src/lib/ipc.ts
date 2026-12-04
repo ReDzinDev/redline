@@ -344,6 +344,14 @@ export function resizePopup(expanded: boolean): Promise<void> {
   return invoke<void>("resize_popup", { expanded });
 }
 
+export function minimizePopup(): Promise<void> {
+  return invoke<void>("minimize_popup");
+}
+
+export function startPopupDrag(): Promise<void> {
+  return invoke<void>("start_popup_drag");
+}
+
 export function acceptPopupResult(
   sessionId: number,
   text: string,
