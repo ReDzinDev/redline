@@ -63,7 +63,11 @@ impl KeyHealth {
             }
             Err(AiError::Unauthorized { message }) if self.worked => {
                 self.unauthorized_count = self.unauthorized_count.saturating_add(1);
-                let first = *self.first_unauthorized_at.get_or_insert(now_secs);
+                // A first 401 "in the future" (the clock went back) restarts the window.
+                let first = match self.first_unauthorized_at {
+                    Some(first) if first <= now_secs => first,
+                    _ => *self.first_unauthorized_at.insert(now_secs),
+                };
                 if self.unauthorized_count >= KEY_REJECTED_AFTER_COUNT
                     && now_secs.saturating_sub(first) >= KEY_REJECTED_AFTER_SECS
                 {
@@ -305,6 +309,28 @@ mod tests {
         assert!(!path.exists());
         assert!(dir.join("settings.bad.json").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_health_restarts_the_401_window_when_the_clock_goes_back() {
+        let mut health = KeyHealth {
+            worked: true,
+            ..KeyHealth::default()
+        };
+        let mut code_at =
+            |now| health.record(Err::<(), _>(AiError::Unauthorized { message: None }), now);
+        // A 401 recorded while the clock was far ahead, then the clock is corrected.
+        assert_eq!(
+            code_at(4_000_000_000).unwrap_err().code(),
+            "ai_key_unverified"
+        );
+        let now = 1_800_000_000;
+        assert_eq!(code_at(now).unwrap_err().code(), "ai_key_unverified");
+        assert_eq!(code_at(now + 60).unwrap_err().code(), "ai_key_unverified");
+        assert_eq!(
+            code_at(now + KEY_REJECTED_AFTER_SECS).unwrap_err().code(),
+            "ai_unauthorized"
+        );
     }
 
     #[test]
