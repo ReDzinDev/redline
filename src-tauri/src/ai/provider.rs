@@ -3,6 +3,10 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::app_info::sanitize_log_value;
+
+const MAX_PROVIDER_MESSAGE_CHARS: usize = 256;
+
 /// Controls how reasoning is disabled (or minimized when mandatory) in OpenRouter requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "effort", rename_all = "snake_case")]
@@ -129,15 +133,17 @@ impl AiError {
 }
 
 /// Extracts OpenRouter's human-readable error message from a JSON response body, if present.
+/// The message is shown in the UI, so control and BiDi characters are removed and it is capped
+/// at `MAX_PROVIDER_MESSAGE_CHARS`, like mid-stream error messages.
 pub fn extract_provider_message(body: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
     let msg = parsed
         .get("error")
         .and_then(|e| e.get("message").and_then(serde_json::Value::as_str))
         .or_else(|| parsed.get("message").and_then(serde_json::Value::as_str))
-        .map(str::trim)
+        .map(|raw| sanitize_log_value(raw, MAX_PROVIDER_MESSAGE_CHARS))
         .filter(|s| !s.is_empty())?;
-    Some(msg.to_string())
+    Some(msg)
 }
 
 /// Maps an HTTP status code, response body, and optional `Retry-After` header into a typed `AiError`.
@@ -195,6 +201,23 @@ mod tests {
 
         let err = map_http_error(502, "", None);
         assert_eq!(err.code(), "ai_bad_gateway");
+    }
+
+    #[test]
+    fn provider_message_is_stripped_of_control_and_bidi_characters_and_capped() {
+        let err = map_http_error(
+            400,
+            r#"{"error":{"message":" a\u202eb\nc\u001b[31m "}}"#,
+            None,
+        );
+        assert_eq!(err.provider_message(), Some("abc[31m"));
+
+        let long = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(5000));
+        let err = map_http_error(500, &long, None);
+        assert_eq!(err.provider_message().map(str::len), Some(256));
+
+        let err = map_http_error(400, r#"{"error":{"message":"\u0007\u202e"}}"#, None);
+        assert_eq!(err.provider_message(), None);
     }
 
     #[test]
