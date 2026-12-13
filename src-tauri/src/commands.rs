@@ -695,6 +695,16 @@ pub async fn lint_text(
     .map_err(|err| ApiErrorDto::new("lint_failed", Some(err.to_string())))
 }
 
+/// The partial text of a cut-off rewrite can be copied, so it gets the same sanitizing as a
+/// complete result.
+fn cut_off_event(request_id: u64, partial: &str, detail: Option<String>) -> RewriteStreamEvent {
+    RewriteStreamEvent::CutOff {
+        request_id,
+        partial_text: sanitize_output_text(partial),
+        detail,
+    }
+}
+
 #[tauri::command]
 pub async fn rewrite_text(
     app: AppHandle,
@@ -829,11 +839,7 @@ pub async fn rewrite_text(
                     accumulated.chars().count(),
                     elapsed_ms
                 );
-                let _ = on_event.send(RewriteStreamEvent::CutOff {
-                    request_id,
-                    partial_text: accumulated,
-                    detail: None,
-                });
+                let _ = on_event.send(cut_off_event(request_id, &accumulated, None));
             }
             Err(AiError::MidStream { message }) if !accumulated.is_empty() => {
                 log::warn!(
@@ -843,11 +849,7 @@ pub async fn rewrite_text(
                     accumulated.chars().count(),
                     elapsed_ms
                 );
-                let _ = on_event.send(RewriteStreamEvent::CutOff {
-                    request_id,
-                    partial_text: accumulated,
-                    detail: message,
-                });
+                let _ = on_event.send(cut_off_event(request_id, &accumulated, message));
             }
             Err(AiError::TimeoutOrNetwork { message }) if !accumulated.is_empty() => {
                 log::warn!(
@@ -857,11 +859,7 @@ pub async fn rewrite_text(
                     accumulated.chars().count(),
                     elapsed_ms
                 );
-                let _ = on_event.send(RewriteStreamEvent::CutOff {
-                    request_id,
-                    partial_text: accumulated,
-                    detail: message,
-                });
+                let _ = on_event.send(cut_off_event(request_id, &accumulated, message));
             }
             Err(err) => {
                 log::warn!(
@@ -1214,4 +1212,19 @@ pub fn take_editor_draft(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_off_partial_text_is_sanitized() {
+        let RewriteStreamEvent::CutOff { partial_text, .. } =
+            cut_off_event(1, "ok\u{E0068}\u{E0069}\u{202e} done", None)
+        else {
+            panic!("expected a cut-off event");
+        };
+        assert_eq!(partial_text, "ok done");
+    }
 }
