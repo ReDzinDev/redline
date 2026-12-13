@@ -1414,6 +1414,8 @@ mod tests {
 
         // Saving a different key forgets it, in memory and on disk.
         let settings = worked_settings();
+        settings::save_to_path(&path, &settings.lock().expect("settings")).expect("seed file");
+        assert!(settings::load_from_path(&path).settings.key_health.worked);
         replace_stored_key(&settings, &path, "new-test-key", get, set).expect("save");
         assert_eq!(stored.borrow().as_deref(), Some("new-test-key"));
         assert_eq!(
