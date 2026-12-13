@@ -1,3 +1,5 @@
+use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +28,7 @@ use crate::dto::{
     SettingsDto, UpdateCheckDto, UpdateDownloadEvent, UsageSummaryDto,
 };
 use crate::history::{HistoryEntry, NewHistoryEntry};
-use crate::settings::KeyHealth;
+use crate::settings::{KeyHealth, Settings};
 use crate::{secrets, settings, windows_mgr};
 
 const MAX_API_KEY_LEN: usize = 512;
@@ -117,17 +119,45 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Forgets what was seen of the stored key, so a new key starts as never having worked.
-fn reset_key_health(state: &AppState) {
-    let mut guard = state
-        .settings
+fn reset_key_health(settings: &Mutex<Settings>, settings_path: &Path) {
+    let mut guard = settings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.key_health != KeyHealth::default() {
         guard.key_health = KeyHealth::default();
-        if let Err(err) = settings::save_to_path(&state.settings_path, &guard) {
+        if let Err(err) = settings::save_to_path(settings_path, &guard) {
             log::warn!("failed saving key health: {err}");
         }
     }
+}
+
+/// `save_api_key` once the key is checked: stores `key` with `set` and forgets key health when
+/// `get` shows that a different key was stored. The key store is passed in so tests avoid it.
+fn replace_stored_key<E>(
+    settings: &Mutex<Settings>,
+    settings_path: &Path,
+    key: &str,
+    get: impl FnOnce() -> Option<String>,
+    set: impl FnOnce(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let previous = get();
+    set(key)?;
+    if previous.as_deref() != Some(key) {
+        reset_key_health(settings, settings_path);
+    }
+    Ok(())
+}
+
+/// `delete_api_key` once requests are cancelled: removes the stored key with `delete` and
+/// forgets key health.
+fn remove_stored_key<E>(
+    settings: &Mutex<Settings>,
+    settings_path: &Path,
+    delete: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    delete()?;
+    reset_key_health(settings, settings_path);
+    Ok(())
 }
 
 /// Records a request outcome in the stored key's `KeyHealth` when `used_key` is still the
@@ -173,12 +203,14 @@ pub fn save_api_key(
             Some("API key contains invalid characters or exceeds maximum length".to_string()),
         ));
     }
-    let previous = secrets::get_api_key().ok().flatten();
-    secrets::set_api_key(trimmed)
-        .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
-    if previous.as_deref() != Some(trimmed) {
-        reset_key_health(&state);
-    }
+    replace_stored_key(
+        &state.settings,
+        &state.settings_path,
+        trimmed,
+        || secrets::get_api_key().ok().flatten(),
+        secrets::set_api_key,
+    )
+    .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
     log::info!("saved OpenRouter API key to Credential Manager");
     Ok(true)
 }
@@ -190,9 +222,12 @@ pub fn delete_api_key(
 ) -> Result<bool, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
     crate::cancel_all_inflight(&state);
-    secrets::delete_api_key()
-        .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
-    reset_key_health(&state);
+    remove_stored_key(
+        &state.settings,
+        &state.settings_path,
+        secrets::delete_api_key,
+    )
+    .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
     log::info!("removed OpenRouter API key from Credential Manager");
     Ok(false)
 }
@@ -1286,5 +1321,74 @@ mod tests {
             panic!("expected a cut-off event");
         };
         assert_eq!(partial_text, "ok done");
+    }
+
+    fn temp_settings_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("redline_commands_{label}_{nanos}"))
+            .join("settings.json")
+    }
+
+    fn worked_settings() -> Mutex<Settings> {
+        let mut settings = Settings::default();
+        settings
+            .key_health
+            .record(Ok(()), 1_000)
+            .expect("key accepted");
+        assert!(settings.key_health.worked);
+        Mutex::new(settings)
+    }
+
+    /// The code a persistent 401 is reported with under the key health in `settings`.
+    fn persistent_401_code(settings: &Mutex<Settings>) -> &'static str {
+        settings
+            .lock()
+            .expect("settings")
+            .key_health
+            .record(Err::<(), _>(AiError::Unauthorized { message: None }), 2_000)
+            .expect_err("persistent 401")
+            .code()
+    }
+
+    #[test]
+    fn replacing_the_key_forgets_that_the_old_key_worked() {
+        let path = temp_settings_path("replace_key");
+        let stored = std::cell::RefCell::new(Some("old-test-key".to_string()));
+        let get = || stored.borrow().clone();
+        let set = |key: &str| {
+            *stored.borrow_mut() = Some(key.to_string());
+            Ok::<(), ()>(())
+        };
+
+        // Saving the key that is already stored keeps what was seen of it.
+        let settings = worked_settings();
+        replace_stored_key(&settings, &path, "old-test-key", get, set).expect("save");
+        assert_eq!(persistent_401_code(&settings), "ai_key_unverified");
+
+        // Saving a different key forgets it, in memory and on disk.
+        let settings = worked_settings();
+        replace_stored_key(&settings, &path, "new-test-key", get, set).expect("save");
+        assert_eq!(stored.borrow().as_deref(), Some("new-test-key"));
+        assert_eq!(
+            settings::load_from_path(&path).settings.key_health,
+            KeyHealth::default()
+        );
+        assert_eq!(persistent_401_code(&settings), "ai_unauthorized");
+
+        // Deleting the key forgets it too.
+        let settings = worked_settings();
+        remove_stored_key(&settings, &path, || {
+            *stored.borrow_mut() = None;
+            Ok::<(), ()>(())
+        })
+        .expect("delete");
+        assert_eq!(*stored.borrow(), None);
+        assert_eq!(persistent_401_code(&settings), "ai_unauthorized");
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
     }
 }

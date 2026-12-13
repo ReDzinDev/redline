@@ -686,22 +686,6 @@ mod tests {
     }
 
     #[test]
-    fn replacing_the_key_forgets_that_the_old_key_worked() {
-        let mut settings = crate::settings::Settings {
-            key_health: worked_key(),
-            ..crate::settings::Settings::default()
-        };
-
-        // What `save_api_key` and `delete_api_key` do when the stored key changes.
-        settings.key_health = KeyHealth::default();
-
-        assert_eq!(
-            persistent_401_key_tests(&mut settings.key_health, &[2_000]),
-            ["ai_unauthorized"]
-        );
-    }
-
-    #[test]
     fn worked_key_is_no_longer_accepted_after_three_401s_over_five_minutes() {
         let mut health = worked_key();
         let start = 10_000;
