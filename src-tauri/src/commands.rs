@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -26,6 +26,7 @@ use crate::dto::{
     SettingsDto, UpdateCheckDto, UpdateDownloadEvent, UsageSummaryDto,
 };
 use crate::history::{HistoryEntry, NewHistoryEntry};
+use crate::settings::KeyHealth;
 use crate::{secrets, settings, windows_mgr};
 
 const MAX_API_KEY_LEN: usize = 512;
@@ -108,8 +109,59 @@ pub fn get_curated_models(
     Ok(curated_model_dtos())
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Forgets what was seen of the stored key, so a new key starts as never having worked.
+fn reset_key_health(state: &AppState) {
+    let mut guard = state
+        .settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.key_health != KeyHealth::default() {
+        guard.key_health = KeyHealth::default();
+        if let Err(err) = settings::save_to_path(&state.settings_path, &guard) {
+            log::warn!("failed saving key health: {err}");
+        }
+    }
+}
+
+/// Records a request outcome in the stored key's `KeyHealth` when `used_key` is still the
+/// stored key, and returns the result to report (see `KeyHealth::record`).
+fn track_key_health<T>(
+    state: &AppState,
+    used_key: &str,
+    result: Result<T, AiError>,
+) -> Result<T, AiError> {
+    if !matches!(result, Ok(_) | Err(AiError::Unauthorized { .. }))
+        || secrets::get_api_key().ok().flatten().as_deref() != Some(used_key)
+    {
+        return result;
+    }
+    let mut guard = state
+        .settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = guard.key_health.clone();
+    let result = guard.key_health.record(result, unix_now_secs());
+    if guard.key_health != before
+        && let Err(err) = settings::save_to_path(&state.settings_path, &guard)
+    {
+        log::warn!("failed saving key health: {err}");
+    }
+    result
+}
+
 #[tauri::command]
-pub fn save_api_key(window: tauri::WebviewWindow, key: String) -> Result<bool, ApiErrorDto> {
+pub fn save_api_key(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<bool, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
     let trimmed = key.trim();
     if trimmed.is_empty() {
@@ -121,8 +173,12 @@ pub fn save_api_key(window: tauri::WebviewWindow, key: String) -> Result<bool, A
             Some("API key contains invalid characters or exceeds maximum length".to_string()),
         ));
     }
+    let previous = secrets::get_api_key().ok().flatten();
     secrets::set_api_key(trimmed)
         .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
+    if previous.as_deref() != Some(trimmed) {
+        reset_key_health(&state);
+    }
     log::info!("saved OpenRouter API key to Credential Manager");
     Ok(true)
 }
@@ -136,6 +192,7 @@ pub fn delete_api_key(
     crate::cancel_all_inflight(&state);
     secrets::delete_api_key()
         .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
+    reset_key_health(&state);
     log::info!("removed OpenRouter API key from Credential Manager");
     Ok(false)
 }
@@ -143,6 +200,7 @@ pub fn delete_api_key(
 #[tauri::command]
 pub async fn test_api_key(
     window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
     key: Option<String>,
 ) -> Result<KeyTestResultDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
@@ -161,7 +219,8 @@ pub async fn test_api_key(
             .ok_or_else(|| ApiErrorDto::new("ai_no_key", None))?,
     };
 
-    test_openrouter_key(&candidate).await.map_err(Into::into)
+    let result = test_openrouter_key(&candidate).await;
+    track_key_health(&state, &candidate, result).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -755,7 +814,7 @@ pub async fn rewrite_text(
         )
     };
 
-    let client = ChatClient::openrouter(api_key, deny_data_collection, require_zdr)?;
+    let client = ChatClient::openrouter(api_key.clone(), deny_data_collection, require_zdr)?;
     let built = build_prompt(&parsed_action, &text);
     let req = ChatRequest {
         model: model_id.clone(),
@@ -781,6 +840,7 @@ pub async fn rewrite_text(
                 });
             })
             .await;
+        let result = track_key_health(&app_for_cleanup.state::<AppState>(), &api_key, result);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
 

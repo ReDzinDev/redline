@@ -59,6 +59,9 @@ pub enum AiError {
     BadRequest { message: Option<String> },
     #[error("unauthorized (401)")]
     Unauthorized { message: Option<String> },
+    /// A persistent 401 for a key that has worked before; see `settings::KeyHealth`.
+    #[error("key could not be verified right now (401 for a key that worked before)")]
+    KeyUnverified { message: Option<String> },
     #[error("out of credits or key limit reached (402)")]
     PaymentRequired { message: Option<String> },
     #[error("request blocked (403)")]
@@ -93,6 +96,7 @@ impl AiError {
             Self::NoKey => "ai_no_key",
             Self::BadRequest { .. } => "ai_bad_request",
             Self::Unauthorized { .. } => "ai_unauthorized",
+            Self::KeyUnverified { .. } => "ai_key_unverified",
             Self::PaymentRequired { .. } => "ai_payment_required",
             Self::Forbidden { .. } => "ai_forbidden",
             Self::NoProvider { .. } => "ai_no_provider",
@@ -110,6 +114,7 @@ impl AiError {
         match self {
             Self::BadRequest { message }
             | Self::Unauthorized { message }
+            | Self::KeyUnverified { message }
             | Self::PaymentRequired { message }
             | Self::Forbidden { message }
             | Self::NoProvider { message }

@@ -398,6 +398,7 @@ mod tests {
     use super::*;
     use crate::ai::models::{CURATED_MODELS, reasoning_mode_for_model};
     use crate::ai::prompts::{Action, build_prompt, postprocess_reply};
+    use crate::settings::{KEY_REJECTED_AFTER_SECS, KeyHealth};
 
     #[test]
     fn request_builder_sets_reasoning_privacy_and_omits_temperature() {
@@ -623,6 +624,121 @@ mod tests {
         assert_eq!(completion.text, "Hi");
         assert_eq!(streamed, "Hi");
         assert_eq!(server.join().expect("server"), 2);
+    }
+
+    /// Runs `checks` key tests, each answered with 401 on every retry, recording each outcome in
+    /// `health` at the given Unix second, and returns the reported error codes.
+    fn persistent_401_key_tests(health: &mut KeyHealth, at_secs: &[u64]) -> Vec<&'static str> {
+        let per_check = 1 + UNAUTHORIZED_RETRY_DELAYS.len();
+        let (base_url, server) =
+            mock_server(vec![
+                http_response("401 Unauthorized", UNAUTHORIZED_BODY);
+                per_check * at_secs.len()
+            ]);
+        let client = reqwest::Client::new();
+        let codes = at_secs
+            .iter()
+            .map(|&now| {
+                let result =
+                    tauri::async_runtime::block_on(fetch_key_info(&client, &base_url, "test-key"));
+                health
+                    .record(result, now)
+                    .expect_err("persistent 401")
+                    .code()
+            })
+            .collect();
+        assert_eq!(server.join().expect("server"), per_check * at_secs.len());
+        codes
+    }
+
+    fn worked_key() -> KeyHealth {
+        let (base_url, server) = mock_server(vec![http_response("200 OK", KEY_OK_BODY)]);
+        let client = reqwest::Client::new();
+        let mut health = KeyHealth::default();
+        let result = tauri::async_runtime::block_on(fetch_key_info(&client, &base_url, "test-key"));
+        health.record(result, 1_000).expect("key accepted");
+        assert_eq!(server.join().expect("server"), 1);
+        assert!(health.worked);
+        health
+    }
+
+    #[test]
+    fn persistent_401_for_a_key_that_never_worked_is_reported_as_unauthorized() {
+        let mut health = KeyHealth::default();
+
+        assert_eq!(
+            persistent_401_key_tests(&mut health, &[1_000]),
+            ["ai_unauthorized"]
+        );
+        assert_eq!(health, KeyHealth::default());
+    }
+
+    #[test]
+    fn persistent_401_for_a_key_that_worked_is_reported_as_unverified() {
+        let mut health = worked_key();
+
+        assert_eq!(
+            persistent_401_key_tests(&mut health, &[2_000]),
+            ["ai_key_unverified"]
+        );
+        assert!(health.worked);
+        assert_eq!(health.unauthorized_count, 1);
+    }
+
+    #[test]
+    fn replacing_the_key_forgets_that_the_old_key_worked() {
+        let mut settings = crate::settings::Settings {
+            key_health: worked_key(),
+            ..crate::settings::Settings::default()
+        };
+
+        // What `save_api_key` and `delete_api_key` do when the stored key changes.
+        settings.key_health = KeyHealth::default();
+
+        assert_eq!(
+            persistent_401_key_tests(&mut settings.key_health, &[2_000]),
+            ["ai_unauthorized"]
+        );
+    }
+
+    #[test]
+    fn worked_key_is_no_longer_accepted_after_three_401s_over_five_minutes() {
+        let mut health = worked_key();
+        let start = 10_000;
+
+        // Many 401s inside five minutes stay temporary, like a long OpenRouter burst.
+        assert_eq!(
+            persistent_401_key_tests(&mut health, &[start, start + 60, start + 120, start + 299]),
+            ["ai_key_unverified"; 4]
+        );
+        // The first 401 at least five minutes after the first one, with three or more seen.
+        assert_eq!(
+            persistent_401_key_tests(&mut health, &[start + KEY_REJECTED_AFTER_SECS]),
+            ["ai_unauthorized"]
+        );
+        assert_eq!(health, KeyHealth::default());
+        // From then on the key is treated as never having worked.
+        assert_eq!(
+            persistent_401_key_tests(&mut health, &[start + 400]),
+            ["ai_unauthorized"]
+        );
+    }
+
+    #[test]
+    fn worked_key_stays_unverified_with_fewer_than_three_401s_or_after_a_success() {
+        let mut health = worked_key();
+
+        // Two 401s an hour apart: too few to give up on the key.
+        assert_eq!(
+            persistent_401_key_tests(&mut health, &[10_000, 13_600]),
+            ["ai_key_unverified"; 2]
+        );
+        // A success in between restarts the count.
+        health.record(Ok(()), 13_700).expect("success");
+        assert_eq!(
+            persistent_401_key_tests(&mut health, &[13_800, 14_000, 20_000]),
+            ["ai_key_unverified", "ai_key_unverified", "ai_unauthorized"]
+        );
     }
 
     /// Opt-in live check (not run in CI):

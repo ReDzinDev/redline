@@ -278,6 +278,12 @@ export function formatApiError(err: ApiErrorDto): {
         detail: err.detail,
         nextStep: "settings",
       };
+    case "ai_key_unverified":
+      return {
+        headline: "Couldn't verify the OpenRouter key right now. Try again in a minute.",
+        detail: err.detail,
+        nextStep: "retry",
+      };
     case "ai_payment_required":
       return {
         headline: "Out of credits or over this key's limit.",
