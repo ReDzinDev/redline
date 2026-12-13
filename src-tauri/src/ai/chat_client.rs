@@ -14,6 +14,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Waits before re-sending a request that OpenRouter answered with 401.
+/// OpenRouter intermittently answers 401 ("User not found.") for a valid key, so one 401 is
+/// not proof that the key is wrong; only a 401 that survives these retries is reported.
+#[cfg(not(test))]
+const UNAUTHORIZED_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(500), Duration::from_millis(1500)];
+#[cfg(test)]
+const UNAUTHORIZED_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(10), Duration::from_millis(10)];
+
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_KEY_BODY_BYTES: usize = 64 * 1024;
 const MAX_MODELS_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -106,6 +116,29 @@ fn build_http_client() -> Result<reqwest::Client, AiError> {
         })
 }
 
+/// Sends the request `build` produces, re-sending it after each `UNAUTHORIZED_RETRY_DELAYS`
+/// pause while the answer is 401. Nothing has been streamed or billed at that point.
+async fn send_retrying_unauthorized(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, AiError> {
+    let mut delays = UNAUTHORIZED_RETRY_DELAYS.iter();
+    loop {
+        let response = build()
+            .send()
+            .await
+            .map_err(|err| AiError::TimeoutOrNetwork {
+                message: Some(err.to_string()),
+            })?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(delay) = delays.next()
+        {
+            tokio::time::sleep(*delay).await;
+            continue;
+        }
+        return Ok(response);
+    }
+}
+
 async fn read_bounded_bytes(
     mut response: reqwest::Response,
     max_bytes: usize,
@@ -144,22 +177,19 @@ impl Provider for ChatClient {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let body = self.build_request_body(&req);
 
-        let mut builder = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&body);
+        let mut response = send_retrying_unauthorized(|| {
+            let mut builder = self
+                .client
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .json(&body);
 
-        for (name, value) in &self.extra_headers {
-            builder = builder.header(name, value);
-        }
-
-        let mut response = builder
-            .send()
-            .await
-            .map_err(|err| AiError::TimeoutOrNetwork {
-                message: Some(err.to_string()),
-            })?;
+            for (name, value) in &self.extra_headers {
+                builder = builder.header(name, value);
+            }
+            builder
+        })
+        .await?;
 
         let status = response.status();
         if !status.is_success() {
@@ -240,16 +270,22 @@ pub async fn test_openrouter_key(api_key: &str) -> Result<KeyTestResultDto, AiEr
     }
 
     let client = build_http_client()?;
-    let url = format!("{OPENROUTER_BASE_URL}/key");
-    let response = client
-        .get(&url)
-        .bearer_auth(trimmed)
-        .header("X-OpenRouter-Title", "Redline")
-        .send()
-        .await
-        .map_err(|err| AiError::TimeoutOrNetwork {
-            message: Some(err.to_string()),
-        })?;
+    fetch_key_info(&client, OPENROUTER_BASE_URL, trimmed).await
+}
+
+async fn fetch_key_info(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+) -> Result<KeyTestResultDto, AiError> {
+    let url = format!("{base_url}/key");
+    let response = send_retrying_unauthorized(|| {
+        client
+            .get(&url)
+            .bearer_auth(api_key)
+            .header("X-OpenRouter-Title", "Redline")
+    })
+    .await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -311,14 +347,14 @@ pub async fn validate_custom_model(
 
     let client = build_http_client()?;
     let url = format!("{OPENROUTER_BASE_URL}/models");
-    let mut req = client.get(&url).header("X-OpenRouter-Title", "Redline");
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
-    }
-
-    let response = req.send().await.map_err(|err| AiError::TimeoutOrNetwork {
-        message: Some(err.to_string()),
-    })?;
+    let response = send_retrying_unauthorized(|| {
+        let mut req = client.get(&url).header("X-OpenRouter-Title", "Redline");
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        req
+    })
+    .await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -453,6 +489,140 @@ mod tests {
             zdr_only.build_request_body(&req).get("provider"),
             Some(&json!({ "zdr": true }))
         );
+    }
+
+    /// Serves `responses` in order on 127.0.0.1, one per connection, then stops.
+    /// Returns the base URL and a handle yielding how many requests were answered.
+    fn mock_server(responses: Vec<String>) -> (String, std::thread::JoinHandle<usize>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let mut served = 0;
+            let mut idle_since = Instant::now();
+            // Stops once no request has arrived for a while, so an extra retry is counted.
+            while idle_since.elapsed() < Duration::from_millis(400) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).expect("blocking");
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let response = responses.get(served).expect("unexpected extra request");
+                stream.write_all(response.as_bytes()).expect("write");
+                served += 1;
+                idle_since = Instant::now();
+            }
+            served
+        });
+        (base_url, handle)
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const UNAUTHORIZED_BODY: &str = r#"{"error":{"message":"User not found.","code":401}}"#;
+    const KEY_OK_BODY: &str = r#"{"data":{"label":"sk-or-v1-abc...xyz","limit":null,"limit_remaining":null,"usage":1.5,"usage_daily":0.25,"usage_weekly":0.5,"usage_monthly":1.5,"is_free_tier":false}}"#;
+
+    #[test]
+    fn key_test_succeeds_when_openrouter_answers_401_before_accepting_the_key() {
+        let (base_url, server) = mock_server(vec![
+            http_response("401 Unauthorized", UNAUTHORIZED_BODY),
+            http_response("401 Unauthorized", UNAUTHORIZED_BODY),
+            http_response("200 OK", KEY_OK_BODY),
+        ]);
+        let client = reqwest::Client::new();
+
+        let result = tauri::async_runtime::block_on(fetch_key_info(&client, &base_url, "test-key"));
+
+        let info = result.expect("a 401 that clears on retry must not fail the key test");
+        assert_eq!(info.label.as_deref(), Some("sk-or-v1-abc...xyz"));
+        assert_eq!(info.usage_daily, Some(0.25));
+        assert_eq!(server.join().expect("server"), 3);
+    }
+
+    #[test]
+    fn key_test_reports_unauthorized_only_after_every_retry_is_401() {
+        let (base_url, server) =
+            mock_server(vec![
+                http_response("401 Unauthorized", UNAUTHORIZED_BODY);
+                1 + UNAUTHORIZED_RETRY_DELAYS.len()
+            ]);
+        let client = reqwest::Client::new();
+
+        let err = tauri::async_runtime::block_on(fetch_key_info(&client, &base_url, "test-key"))
+            .expect_err("persistent 401");
+
+        assert_eq!(err.code(), "ai_unauthorized");
+        assert_eq!(err.provider_message(), Some("User not found."));
+        assert_eq!(server.join().expect("server"), 3);
+    }
+
+    #[test]
+    fn key_test_never_reports_transient_statuses_as_unauthorized() {
+        for (status, expected_code) in [
+            ("408 Request Timeout", "ai_network"),
+            ("429 Too Many Requests", "ai_rate_limited"),
+            ("500 Internal Server Error", "ai_unexpected"),
+            ("502 Bad Gateway", "ai_bad_gateway"),
+            ("503 Service Unavailable", "ai_no_provider"),
+        ] {
+            let (base_url, server) = mock_server(vec![http_response(status, "{}")]);
+            let client = reqwest::Client::new();
+
+            let err =
+                tauri::async_runtime::block_on(fetch_key_info(&client, &base_url, "test-key"))
+                    .expect_err(status);
+
+            assert_eq!(err.code(), expected_code, "status {status}");
+            assert_eq!(server.join().expect("server"), 1, "status {status}");
+        }
+    }
+
+    #[test]
+    fn rewrite_stream_retries_a_401_before_any_token_is_streamed() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_server(vec![
+            http_response("401 Unauthorized", UNAUTHORIZED_BODY),
+            http_response("200 OK", sse),
+        ]);
+        let client = ChatClient {
+            client: reqwest::Client::new(),
+            base_url,
+            api_key: "test-key".to_string(),
+            extra_headers: Vec::new(),
+            extra_body: Map::new(),
+        };
+        let req = ChatRequest {
+            model: "anthropic/claude-haiku-5.5".to_string(),
+            system: "sys".to_string(),
+            user: "usr".to_string(),
+            max_tokens: 64,
+            reasoning: ReasoningMode::Omit,
+        };
+
+        let mut streamed = String::new();
+        let completion =
+            tauri::async_runtime::block_on(client.stream(req, |delta| streamed.push_str(delta)))
+                .expect("a 401 that clears on retry must not fail the rewrite");
+
+        assert_eq!(completion.text, "Hi");
+        assert_eq!(streamed, "Hi");
+        assert_eq!(server.join().expect("server"), 2);
     }
 
     /// Opt-in live check (not run in CI):
