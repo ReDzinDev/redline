@@ -161,25 +161,53 @@ fn remove_stored_key<E>(
 }
 
 /// Records a request outcome in the stored key's `KeyHealth` when `used_key` is still the
-/// stored key, and returns the result to report (see `KeyHealth::record`).
+/// stored key, and returns the result to report (see `KeyHealth::record`). `streamed` says the
+/// provider streamed content for the request: it accepted the key, so an error after that (a
+/// cut-off or mid-stream error) counts as a success for the key and is returned unchanged.
 fn track_key_health<T>(
     state: &AppState,
     used_key: &str,
     result: Result<T, AiError>,
+    streamed: bool,
 ) -> Result<T, AiError> {
-    if !matches!(result, Ok(_) | Err(AiError::Unauthorized { .. }))
-        || secrets::get_api_key().ok().flatten().as_deref() != Some(used_key)
-    {
+    record_key_health(
+        &state.settings,
+        &state.settings_path,
+        used_key,
+        || secrets::get_api_key().ok().flatten(),
+        result,
+        streamed,
+        unix_now_secs(),
+    )
+}
+
+/// `track_key_health` with the key store read through `stored_key`, so tests avoid it.
+fn record_key_health<T>(
+    settings: &Mutex<Settings>,
+    settings_path: &Path,
+    used_key: &str,
+    stored_key: impl FnOnce() -> Option<String>,
+    result: Result<T, AiError>,
+    streamed: bool,
+    now_secs: u64,
+) -> Result<T, AiError> {
+    let counts = result.is_ok() || streamed || matches!(result, Err(AiError::Unauthorized { .. }));
+    if !counts || stored_key().as_deref() != Some(used_key) {
         return result;
     }
-    let mut guard = state
-        .settings
+    let mut guard = settings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = guard.key_health.clone();
-    let result = guard.key_health.record(result, unix_now_secs());
+    let result = match result {
+        Err(err) if streamed => {
+            let _ = guard.key_health.record(Ok(()), now_secs);
+            Err(err)
+        }
+        result => guard.key_health.record(result, now_secs),
+    };
     if guard.key_health != before
-        && let Err(err) = settings::save_to_path(&state.settings_path, &guard)
+        && let Err(err) = settings::save_to_path(settings_path, &guard)
     {
         log::warn!("failed saving key health: {err}");
     }
@@ -255,7 +283,7 @@ pub async fn test_api_key(
     };
 
     let result = test_openrouter_key(&candidate).await;
-    track_key_health(&state, &candidate, result).map_err(Into::into)
+    track_key_health(&state, &candidate, result, false).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -875,7 +903,12 @@ pub async fn rewrite_text(
                 });
             })
             .await;
-        let result = track_key_health(&app_for_cleanup.state::<AppState>(), &api_key, result);
+        let result = track_key_health(
+            &app_for_cleanup.state::<AppState>(),
+            &api_key,
+            result,
+            !accumulated.is_empty(),
+        );
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -1388,6 +1421,47 @@ mod tests {
         .expect("delete");
         assert_eq!(*stored.borrow(), None);
         assert_eq!(persistent_401_code(&settings), "ai_unauthorized");
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn an_error_after_streamed_text_counts_as_the_key_working() {
+        let path = temp_settings_path("streamed_error");
+        let record = |settings: &Mutex<Settings>, error: AiError, streamed: bool| {
+            record_key_health::<()>(
+                settings,
+                &path,
+                "test-key",
+                || Some("test-key".to_string()),
+                Err(error),
+                streamed,
+                1_000,
+            )
+            .expect_err("the error is reported unchanged")
+            .code()
+        };
+
+        for (error, code) in [
+            (AiError::CutOff, "ai_cut_off"),
+            (AiError::MidStream { message: None }, "ai_mid_stream"),
+            (AiError::TimeoutOrNetwork { message: None }, "ai_network"),
+        ] {
+            let settings = Mutex::new(Settings::default());
+            assert_eq!(record(&settings, error, true), code);
+            assert!(
+                settings.lock().expect("settings").key_health.worked,
+                "{code}"
+            );
+        }
+
+        // With nothing streamed, the same error says nothing about the key.
+        let settings = Mutex::new(Settings::default());
+        assert_eq!(record(&settings, AiError::CutOff, false), "ai_cut_off");
+        assert_eq!(
+            settings.lock().expect("settings").key_health,
+            KeyHealth::default()
+        );
 
         let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
     }
