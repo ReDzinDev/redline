@@ -510,14 +510,25 @@ mod tests {
                     continue;
                 };
                 stream.set_nonblocking(false).expect("blocking");
+                // Reads the whole request, body included: closing a socket with unread data
+                // can reset the connection on Windows before the client reads the response.
                 let mut request = Vec::new();
                 let mut buf = [0u8; 1024];
-                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut request_len = None;
+                while request_len.is_none_or(|len| request.len() < len) {
                     let n = stream.read(&mut buf).expect("read");
-                    if n == 0 {
-                        break;
-                    }
+                    assert!(n > 0, "client closed the connection mid-request");
                     request.extend_from_slice(&buf[..n]);
+                    if request_len.is_none()
+                        && let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let body_len = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().expect("content-length"));
+                        request_len = Some(end + 4 + body_len);
+                    }
                 }
                 let response = responses.get(served).expect("unexpected extra request");
                 stream.write_all(response.as_bytes()).expect("write");
