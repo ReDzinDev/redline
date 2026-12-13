@@ -3,6 +3,7 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ai::prompts::sanitize_output_text;
 use crate::app_info::sanitize_log_value;
 
 const MAX_PROVIDER_MESSAGE_CHARS: usize = 256;
@@ -137,16 +138,36 @@ impl AiError {
     }
 }
 
-/// Extracts OpenRouter's human-readable error message from a JSON response body, if present.
-/// The message is shown in the UI, so control and BiDi characters are removed and it is capped
-/// at `MAX_PROVIDER_MESSAGE_CHARS`, like mid-stream error messages.
+/// Cleans a provider error message for the UI: each run of line breaks becomes one space, the
+/// characters `sanitize_output_text` strips (controls, BiDi, invisible tags) and tabs are
+/// removed, and the result is capped at `MAX_PROVIDER_MESSAGE_CHARS` characters.
+pub fn sanitize_provider_message(raw: &str) -> String {
+    let mut spaced = String::with_capacity(raw.len());
+    let mut after_break = false;
+    for ch in raw.chars() {
+        let is_break = matches!(
+            ch,
+            '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        );
+        if !is_break {
+            spaced.push(ch);
+        } else if !after_break {
+            spaced.push(' ');
+        }
+        after_break = is_break;
+    }
+    sanitize_log_value(&sanitize_output_text(&spaced), MAX_PROVIDER_MESSAGE_CHARS)
+}
+
+/// Extracts OpenRouter's human-readable error message from a JSON response body, if present,
+/// cleaned with `sanitize_provider_message` like mid-stream error messages.
 pub fn extract_provider_message(body: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
     let msg = parsed
         .get("error")
         .and_then(|e| e.get("message").and_then(serde_json::Value::as_str))
         .or_else(|| parsed.get("message").and_then(serde_json::Value::as_str))
-        .map(|raw| sanitize_log_value(raw, MAX_PROVIDER_MESSAGE_CHARS))
+        .map(sanitize_provider_message)
         .filter(|s| !s.is_empty())?;
     Some(msg)
 }
@@ -215,14 +236,31 @@ mod tests {
             r#"{"error":{"message":" a\u202eb\nc\u001b[31m "}}"#,
             None,
         );
-        assert_eq!(err.provider_message(), Some("abc[31m"));
+        assert_eq!(err.provider_message(), Some("ab c[31m"));
 
         let long = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(5000));
         let err = map_http_error(500, &long, None);
         assert_eq!(err.provider_message().map(str::len), Some(256));
 
+        // The cap counts characters, not bytes.
+        let long = format!(r#"{{"error":{{"message":"{}"}}}}"#, "é".repeat(5000));
+        let err = map_http_error(500, &long, None);
+        assert_eq!(err.provider_message().map(|m| m.chars().count()), Some(256));
+
         let err = map_http_error(400, r#"{"error":{"message":"\u0007\u202e"}}"#, None);
         assert_eq!(err.provider_message(), None);
+    }
+
+    #[test]
+    fn provider_message_keeps_word_boundaries_and_drops_tag_characters() {
+        assert_eq!(
+            sanitize_provider_message("Invalid\r\n\r\nmodel\nID\u{2028}given"),
+            "Invalid model ID given"
+        );
+        assert_eq!(
+            sanitize_provider_message("\nBad\u{E0068}\u{E0069} key\n"),
+            "Bad key"
+        );
     }
 
     #[test]

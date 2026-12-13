@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 use crate::ai::prompts::sanitize_output_text;
-use crate::ai::provider::{AiError, Completion};
+use crate::ai::provider::{AiError, Completion, sanitize_provider_message};
 use crate::app_info::sanitize_log_value;
 
 const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
@@ -195,7 +195,7 @@ impl SseParser {
         if let Some(err) = parsed.error {
             status.saw_data = true;
             return Err(AiError::MidStream {
-                message: err.message.map(|m| sanitize_log_value(&m, 256)),
+                message: err.message.as_deref().map(sanitize_provider_message),
             });
         }
 
