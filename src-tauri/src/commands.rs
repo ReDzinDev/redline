@@ -119,13 +119,10 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Forgets what was seen of the stored key, so a new key starts as never having worked.
-fn reset_key_health(settings: &Mutex<Settings>, settings_path: &Path) {
-    let mut guard = settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.key_health != KeyHealth::default() {
-        guard.key_health = KeyHealth::default();
-        if let Err(err) = settings::save_to_path(settings_path, &guard) {
+fn reset_key_health(settings: &mut Settings, settings_path: &Path) {
+    if settings.key_health != KeyHealth::default() {
+        settings.key_health = KeyHealth::default();
+        if let Err(err) = settings::save_to_path(settings_path, settings) {
             log::warn!("failed saving key health: {err}");
         }
     }
@@ -133,6 +130,8 @@ fn reset_key_health(settings: &Mutex<Settings>, settings_path: &Path) {
 
 /// `save_api_key` once the key is checked: stores `key` with `set` and forgets key health when
 /// `get` shows that a different key was stored. The key store is passed in so tests avoid it.
+/// The settings lock is held throughout, so `record_key_health` sees the old key and its health
+/// or the new key and reset health, never the new key with the old health.
 fn replace_stored_key<E>(
     settings: &Mutex<Settings>,
     settings_path: &Path,
@@ -140,23 +139,29 @@ fn replace_stored_key<E>(
     get: impl FnOnce() -> Option<String>,
     set: impl FnOnce(&str) -> Result<(), E>,
 ) -> Result<(), E> {
+    let mut guard = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let previous = get();
     set(key)?;
     if previous.as_deref() != Some(key) {
-        reset_key_health(settings, settings_path);
+        reset_key_health(&mut guard, settings_path);
     }
     Ok(())
 }
 
 /// `delete_api_key` once requests are cancelled: removes the stored key with `delete` and
-/// forgets key health.
+/// forgets key health, under the settings lock like `replace_stored_key`.
 fn remove_stored_key<E>(
     settings: &Mutex<Settings>,
     settings_path: &Path,
     delete: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
+    let mut guard = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     delete()?;
-    reset_key_health(settings, settings_path);
+    reset_key_health(&mut guard, settings_path);
     Ok(())
 }
 
@@ -182,6 +187,8 @@ fn track_key_health<T>(
 }
 
 /// `track_key_health` with the key store read through `stored_key`, so tests avoid it.
+/// `stored_key` is compared and the outcome recorded under one settings lock, the lock
+/// `replace_stored_key` and `remove_stored_key` hold while they change the key.
 fn record_key_health<T>(
     settings: &Mutex<Settings>,
     settings_path: &Path,
@@ -192,12 +199,15 @@ fn record_key_health<T>(
     now_secs: u64,
 ) -> Result<T, AiError> {
     let counts = result.is_ok() || streamed || matches!(result, Err(AiError::Unauthorized { .. }));
-    if !counts || stored_key().as_deref() != Some(used_key) {
+    if !counts {
         return result;
     }
     let mut guard = settings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if stored_key().as_deref() != Some(used_key) {
+        return result;
+    }
     let before = guard.key_health.clone();
     let result = match result {
         Err(err) if streamed => {
@@ -1458,6 +1468,58 @@ mod tests {
         // With nothing streamed, the same error says nothing about the key.
         let settings = Mutex::new(Settings::default());
         assert_eq!(record(&settings, AiError::CutOff, false), "ai_cut_off");
+        assert_eq!(
+            settings.lock().expect("settings").key_health,
+            KeyHealth::default()
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn a_result_for_the_old_key_is_not_recorded_against_a_key_saved_meanwhile() {
+        let path = temp_settings_path("key_race");
+        let settings = Mutex::new(Settings::default());
+        let stored = Mutex::new(Some("old-test-key".to_string()));
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // A request made with the old key succeeds, and the new key is saved right after
+                // the stored key is read for the comparison.
+                let _ = record_key_health(
+                    &settings,
+                    &path,
+                    "old-test-key",
+                    || {
+                        let current = stored.lock().expect("store").clone();
+                        checked_tx.send(()).expect("signal");
+                        std::thread::sleep(Duration::from_millis(100));
+                        current
+                    },
+                    Ok(()),
+                    false,
+                    1_000,
+                );
+            });
+            checked_rx.recv().expect("checked");
+            replace_stored_key(
+                &settings,
+                &path,
+                "new-test-key",
+                || stored.lock().expect("store").clone(),
+                |key: &str| {
+                    *stored.lock().expect("store") = Some(key.to_string());
+                    Ok::<(), ()>(())
+                },
+            )
+            .expect("save");
+        });
+
+        assert_eq!(
+            stored.lock().expect("store").as_deref(),
+            Some("new-test-key")
+        );
         assert_eq!(
             settings.lock().expect("settings").key_health,
             KeyHealth::default()
