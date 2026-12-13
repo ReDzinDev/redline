@@ -138,8 +138,8 @@ impl AiError {
     }
 }
 
-/// Cleans a provider error message for the UI: each run of line breaks becomes one space, the
-/// characters `sanitize_output_text` strips (controls, BiDi, invisible tags) and tabs are
+/// Cleans a provider error message for the UI: each run of line breaks and tabs becomes one
+/// space, the characters `sanitize_output_text` strips (controls, BiDi, invisible tags) are
 /// removed, and the result is capped at `MAX_PROVIDER_MESSAGE_CHARS` characters.
 pub fn sanitize_provider_message(raw: &str) -> String {
     let mut spaced = String::with_capacity(raw.len());
@@ -147,7 +147,7 @@ pub fn sanitize_provider_message(raw: &str) -> String {
     for ch in raw.chars() {
         let is_break = matches!(
             ch,
-            '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            '\n' | '\r' | '\t' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
         );
         if !is_break {
             spaced.push(ch);
@@ -260,6 +260,10 @@ mod tests {
         assert_eq!(
             sanitize_provider_message("\nBad\u{E0068}\u{E0069} key\n"),
             "Bad key"
+        );
+        assert_eq!(
+            sanitize_provider_message("Rate\tlimit\t\r\n\texceeded"),
+            "Rate limit exceeded"
         );
     }
 
