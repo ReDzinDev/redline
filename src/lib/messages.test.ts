@@ -70,6 +70,25 @@ describe("formatApiError", () => {
     expect(withoutSeconds.nextStep).toBe("retry");
   });
 
+  it("presents a 401 for a key that has worked as temporary, unlike a rejected key", () => {
+    const unverified = formatApiError({
+      code: "ai_key_unverified",
+      detail: "User not found.",
+      retryAfterSecs: null,
+    });
+    expect(unverified.headline).toContain("Couldn't verify the OpenRouter key right now");
+    expect(unverified.detail).toBe("User not found.");
+    expect(unverified.nextStep).toBe("retry");
+
+    const rejected = formatApiError({
+      code: "ai_unauthorized",
+      detail: null,
+      retryAfterSecs: null,
+    });
+    expect(rejected.headline).toContain("didn't accept the key");
+    expect(rejected.nextStep).toBe("settings");
+  });
+
   it("maps non-AI system error codes without falling back to generic prose", () => {
     const codes = [
       "selection_too_long",

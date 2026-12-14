@@ -274,9 +274,15 @@ export function formatApiError(err: ApiErrorDto): {
       };
     case "ai_unauthorized":
       return {
-        headline: "OpenRouter rejected the key.",
+        headline: "OpenRouter didn't accept the key. If the key is correct, try again in a minute.",
         detail: err.detail,
         nextStep: "settings",
+      };
+    case "ai_key_unverified":
+      return {
+        headline: "Couldn't verify the OpenRouter key right now. Try again in a minute.",
+        detail: err.detail,
+        nextStep: "retry",
       };
     case "ai_payment_required":
       return {

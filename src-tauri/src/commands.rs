@@ -1,5 +1,7 @@
+use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -26,6 +28,7 @@ use crate::dto::{
     SettingsDto, UpdateCheckDto, UpdateDownloadEvent, UsageSummaryDto,
 };
 use crate::history::{HistoryEntry, NewHistoryEntry};
+use crate::settings::{KeyHealth, Settings};
 use crate::{secrets, settings, windows_mgr};
 
 const MAX_API_KEY_LEN: usize = 512;
@@ -108,8 +111,125 @@ pub fn get_curated_models(
     Ok(curated_model_dtos())
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Forgets what was seen of the stored key, so a new key starts as never having worked.
+fn reset_key_health(settings: &mut Settings, settings_path: &Path) {
+    if settings.key_health != KeyHealth::default() {
+        settings.key_health = KeyHealth::default();
+        if let Err(err) = settings::save_to_path(settings_path, settings) {
+            log::warn!("failed saving key health: {err}");
+        }
+    }
+}
+
+/// `save_api_key` once the key is checked: stores `key` with `set` and forgets key health when
+/// `get` shows that a different key was stored. The key store is passed in so tests avoid it.
+/// The settings lock is held throughout, so `record_key_health` sees the old key and its health
+/// or the new key and reset health, never the new key with the old health.
+fn replace_stored_key<E>(
+    settings: &Mutex<Settings>,
+    settings_path: &Path,
+    key: &str,
+    get: impl FnOnce() -> Option<String>,
+    set: impl FnOnce(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut guard = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previous = get();
+    set(key)?;
+    if previous.as_deref() != Some(key) {
+        reset_key_health(&mut guard, settings_path);
+    }
+    Ok(())
+}
+
+/// `delete_api_key` once requests are cancelled: removes the stored key with `delete` and
+/// forgets key health, under the settings lock like `replace_stored_key`.
+fn remove_stored_key<E>(
+    settings: &Mutex<Settings>,
+    settings_path: &Path,
+    delete: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut guard = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    delete()?;
+    reset_key_health(&mut guard, settings_path);
+    Ok(())
+}
+
+/// Records a request outcome in the stored key's `KeyHealth` when `used_key` is still the
+/// stored key, and returns the result to report (see `KeyHealth::record`). `streamed` says the
+/// provider streamed content for the request: it accepted the key, so an error after that (a
+/// cut-off or mid-stream error) counts as a success for the key and is returned unchanged.
+fn track_key_health<T>(
+    state: &AppState,
+    used_key: &str,
+    result: Result<T, AiError>,
+    streamed: bool,
+) -> Result<T, AiError> {
+    record_key_health(
+        &state.settings,
+        &state.settings_path,
+        used_key,
+        || secrets::get_api_key().ok().flatten(),
+        result,
+        streamed,
+        unix_now_secs(),
+    )
+}
+
+/// `track_key_health` with the key store read through `stored_key`, so tests avoid it.
+/// `stored_key` is compared and the outcome recorded under one settings lock, the lock
+/// `replace_stored_key` and `remove_stored_key` hold while they change the key.
+fn record_key_health<T>(
+    settings: &Mutex<Settings>,
+    settings_path: &Path,
+    used_key: &str,
+    stored_key: impl FnOnce() -> Option<String>,
+    result: Result<T, AiError>,
+    streamed: bool,
+    now_secs: u64,
+) -> Result<T, AiError> {
+    let counts = result.is_ok() || streamed || matches!(result, Err(AiError::Unauthorized { .. }));
+    if !counts {
+        return result;
+    }
+    let mut guard = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if stored_key().as_deref() != Some(used_key) {
+        return result;
+    }
+    let before = guard.key_health.clone();
+    let result = match result {
+        Err(err) if streamed => {
+            let _ = guard.key_health.record(Ok(()), now_secs);
+            Err(err)
+        }
+        result => guard.key_health.record(result, now_secs),
+    };
+    if guard.key_health != before
+        && let Err(err) = settings::save_to_path(settings_path, &guard)
+    {
+        log::warn!("failed saving key health: {err}");
+    }
+    result
+}
+
 #[tauri::command]
-pub fn save_api_key(window: tauri::WebviewWindow, key: String) -> Result<bool, ApiErrorDto> {
+pub fn save_api_key(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<bool, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
     let trimmed = key.trim();
     if trimmed.is_empty() {
@@ -121,8 +241,14 @@ pub fn save_api_key(window: tauri::WebviewWindow, key: String) -> Result<bool, A
             Some("API key contains invalid characters or exceeds maximum length".to_string()),
         ));
     }
-    secrets::set_api_key(trimmed)
-        .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
+    replace_stored_key(
+        &state.settings,
+        &state.settings_path,
+        trimmed,
+        || secrets::get_api_key().ok().flatten(),
+        secrets::set_api_key,
+    )
+    .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
     log::info!("saved OpenRouter API key to Credential Manager");
     Ok(true)
 }
@@ -134,8 +260,12 @@ pub fn delete_api_key(
 ) -> Result<bool, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
     crate::cancel_all_inflight(&state);
-    secrets::delete_api_key()
-        .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
+    remove_stored_key(
+        &state.settings,
+        &state.settings_path,
+        secrets::delete_api_key,
+    )
+    .map_err(|err| ApiErrorDto::new("secret_store_error", Some(err.to_string())))?;
     log::info!("removed OpenRouter API key from Credential Manager");
     Ok(false)
 }
@@ -143,6 +273,7 @@ pub fn delete_api_key(
 #[tauri::command]
 pub async fn test_api_key(
     window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
     key: Option<String>,
 ) -> Result<KeyTestResultDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
@@ -161,7 +292,8 @@ pub async fn test_api_key(
             .ok_or_else(|| ApiErrorDto::new("ai_no_key", None))?,
     };
 
-    test_openrouter_key(&candidate).await.map_err(Into::into)
+    let result = test_openrouter_key(&candidate).await;
+    track_key_health(&state, &candidate, result, false).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -695,6 +827,16 @@ pub async fn lint_text(
     .map_err(|err| ApiErrorDto::new("lint_failed", Some(err.to_string())))
 }
 
+/// The partial text of a cut-off rewrite can be copied, so it gets the same sanitizing as a
+/// complete result.
+fn cut_off_event(request_id: u64, partial: &str, detail: Option<String>) -> RewriteStreamEvent {
+    RewriteStreamEvent::CutOff {
+        request_id,
+        partial_text: sanitize_output_text(partial),
+        detail,
+    }
+}
+
 #[tauri::command]
 pub async fn rewrite_text(
     app: AppHandle,
@@ -745,7 +887,7 @@ pub async fn rewrite_text(
         )
     };
 
-    let client = ChatClient::openrouter(api_key, deny_data_collection, require_zdr)?;
+    let client = ChatClient::openrouter(api_key.clone(), deny_data_collection, require_zdr)?;
     let built = build_prompt(&parsed_action, &text);
     let req = ChatRequest {
         model: model_id.clone(),
@@ -771,6 +913,12 @@ pub async fn rewrite_text(
                 });
             })
             .await;
+        let result = track_key_health(
+            &app_for_cleanup.state::<AppState>(),
+            &api_key,
+            result,
+            !accumulated.is_empty(),
+        );
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -829,11 +977,7 @@ pub async fn rewrite_text(
                     accumulated.chars().count(),
                     elapsed_ms
                 );
-                let _ = on_event.send(RewriteStreamEvent::CutOff {
-                    request_id,
-                    partial_text: accumulated,
-                    detail: None,
-                });
+                let _ = on_event.send(cut_off_event(request_id, &accumulated, None));
             }
             Err(AiError::MidStream { message }) if !accumulated.is_empty() => {
                 log::warn!(
@@ -843,11 +987,7 @@ pub async fn rewrite_text(
                     accumulated.chars().count(),
                     elapsed_ms
                 );
-                let _ = on_event.send(RewriteStreamEvent::CutOff {
-                    request_id,
-                    partial_text: accumulated,
-                    detail: message,
-                });
+                let _ = on_event.send(cut_off_event(request_id, &accumulated, message));
             }
             Err(AiError::TimeoutOrNetwork { message }) if !accumulated.is_empty() => {
                 log::warn!(
@@ -857,11 +997,7 @@ pub async fn rewrite_text(
                     accumulated.chars().count(),
                     elapsed_ms
                 );
-                let _ = on_event.send(RewriteStreamEvent::CutOff {
-                    request_id,
-                    partial_text: accumulated,
-                    detail: message,
-                });
+                let _ = on_event.send(cut_off_event(request_id, &accumulated, message));
             }
             Err(err) => {
                 log::warn!(
@@ -1214,4 +1350,183 @@ pub fn take_editor_draft(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_off_partial_text_is_sanitized() {
+        let RewriteStreamEvent::CutOff { partial_text, .. } =
+            cut_off_event(1, "ok\u{E0068}\u{E0069}\u{202e} done", None)
+        else {
+            panic!("expected a cut-off event");
+        };
+        assert_eq!(partial_text, "ok done");
+    }
+
+    fn temp_settings_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("redline_commands_{label}_{nanos}"))
+            .join("settings.json")
+    }
+
+    fn worked_settings() -> Mutex<Settings> {
+        let mut settings = Settings::default();
+        settings
+            .key_health
+            .record(Ok(()), 1_000)
+            .expect("key accepted");
+        assert!(settings.key_health.worked);
+        Mutex::new(settings)
+    }
+
+    /// The code a persistent 401 is reported with under the key health in `settings`.
+    fn persistent_401_code(settings: &Mutex<Settings>) -> &'static str {
+        settings
+            .lock()
+            .expect("settings")
+            .key_health
+            .record(Err::<(), _>(AiError::Unauthorized { message: None }), 2_000)
+            .expect_err("persistent 401")
+            .code()
+    }
+
+    #[test]
+    fn replacing_the_key_forgets_that_the_old_key_worked() {
+        let path = temp_settings_path("replace_key");
+        let stored = std::cell::RefCell::new(Some("old-test-key".to_string()));
+        let get = || stored.borrow().clone();
+        let set = |key: &str| {
+            *stored.borrow_mut() = Some(key.to_string());
+            Ok::<(), ()>(())
+        };
+
+        // Saving the key that is already stored keeps what was seen of it.
+        let settings = worked_settings();
+        replace_stored_key(&settings, &path, "old-test-key", get, set).expect("save");
+        assert_eq!(persistent_401_code(&settings), "ai_key_unverified");
+
+        // Saving a different key forgets it, in memory and on disk.
+        let settings = worked_settings();
+        settings::save_to_path(&path, &settings.lock().expect("settings")).expect("seed file");
+        assert!(settings::load_from_path(&path).settings.key_health.worked);
+        replace_stored_key(&settings, &path, "new-test-key", get, set).expect("save");
+        assert_eq!(stored.borrow().as_deref(), Some("new-test-key"));
+        assert_eq!(
+            settings::load_from_path(&path).settings.key_health,
+            KeyHealth::default()
+        );
+        assert_eq!(persistent_401_code(&settings), "ai_unauthorized");
+
+        // Deleting the key forgets it too.
+        let settings = worked_settings();
+        remove_stored_key(&settings, &path, || {
+            *stored.borrow_mut() = None;
+            Ok::<(), ()>(())
+        })
+        .expect("delete");
+        assert_eq!(*stored.borrow(), None);
+        assert_eq!(persistent_401_code(&settings), "ai_unauthorized");
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn an_error_after_streamed_text_counts_as_the_key_working() {
+        let path = temp_settings_path("streamed_error");
+        let record = |settings: &Mutex<Settings>, error: AiError, streamed: bool| {
+            record_key_health::<()>(
+                settings,
+                &path,
+                "test-key",
+                || Some("test-key".to_string()),
+                Err(error),
+                streamed,
+                1_000,
+            )
+            .expect_err("the error is reported unchanged")
+            .code()
+        };
+
+        for (error, code) in [
+            (AiError::CutOff, "ai_cut_off"),
+            (AiError::MidStream { message: None }, "ai_mid_stream"),
+            (AiError::TimeoutOrNetwork { message: None }, "ai_network"),
+        ] {
+            let settings = Mutex::new(Settings::default());
+            assert_eq!(record(&settings, error, true), code);
+            assert!(
+                settings.lock().expect("settings").key_health.worked,
+                "{code}"
+            );
+        }
+
+        // With nothing streamed, the same error says nothing about the key.
+        let settings = Mutex::new(Settings::default());
+        assert_eq!(record(&settings, AiError::CutOff, false), "ai_cut_off");
+        assert_eq!(
+            settings.lock().expect("settings").key_health,
+            KeyHealth::default()
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn a_result_for_the_old_key_is_not_recorded_against_a_key_saved_meanwhile() {
+        let path = temp_settings_path("key_race");
+        let settings = Mutex::new(Settings::default());
+        let stored = Mutex::new(Some("old-test-key".to_string()));
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // A request made with the old key succeeds, and the new key is saved right after
+                // the stored key is read for the comparison.
+                let _ = record_key_health(
+                    &settings,
+                    &path,
+                    "old-test-key",
+                    || {
+                        let current = stored.lock().expect("store").clone();
+                        checked_tx.send(()).expect("signal");
+                        std::thread::sleep(Duration::from_millis(100));
+                        current
+                    },
+                    Ok(()),
+                    false,
+                    1_000,
+                );
+            });
+            checked_rx.recv().expect("checked");
+            replace_stored_key(
+                &settings,
+                &path,
+                "new-test-key",
+                || stored.lock().expect("store").clone(),
+                |key: &str| {
+                    *stored.lock().expect("store") = Some(key.to_string());
+                    Ok::<(), ()>(())
+                },
+            )
+            .expect("save");
+        });
+
+        assert_eq!(
+            stored.lock().expect("store").as_deref(),
+            Some("new-test-key")
+        );
+        assert_eq!(
+            settings.lock().expect("settings").key_health,
+            KeyHealth::default()
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
 }

@@ -24,6 +24,7 @@ export type ErrorCode =
   | "ai_no_key"
   | "ai_bad_request"
   | "ai_unauthorized"
+  | "ai_key_unverified"
   | "ai_payment_required"
   | "ai_forbidden"
   | "ai_no_provider"

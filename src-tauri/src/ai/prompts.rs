@@ -101,6 +101,9 @@ pub fn restore_line_endings(text: &str, ending: LineEnding) -> String {
 /// - Normalizes `\r\n` and bare `\r` to `\n`.
 /// - Strips interior NUL (`U+0000`), C0/C1 control codes (preserving only `\n` and `\t`), DEL,
 ///   and Unicode BiDi override/isolate formatting characters that could spoof visual preview.
+/// - Strips the Unicode tag block (`U+E0000..=U+E007F`): invisible characters that can carry
+///   hidden ASCII text into a paste. The only cost is that the three subdivision flags
+///   (England, Scotland, Wales) show as a plain black flag.
 pub fn sanitize_output_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -118,7 +121,8 @@ pub fn sanitize_output_text(raw: &str) -> String {
             | '\u{200E}'
             | '\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}' => {}
+            | '\u{2066}'..='\u{2069}'
+            | '\u{E0000}'..='\u{E007F}' => {}
             c => out.push(c),
         }
     }
@@ -373,5 +377,15 @@ mod tests {
     fn sanitize_output_strips_nul_controls_and_bidi_while_keeping_tabs_and_newlines() {
         let input = "Hello\0\x1b\x07\u{202e}\u{2066}\tWorld\r\nLine2\rLine3 🚀";
         assert_eq!(sanitize_output_text(input), "Hello\tWorld\nLine2\nLine3 🚀");
+    }
+
+    #[test]
+    fn sanitize_output_strips_invisible_tag_characters_but_keeps_joiners() {
+        // "hi" spelled in tag characters is invisible in the preview but would be pasted.
+        let input = "ok\u{E0068}\u{E0069}\u{E007F} 👩\u{200D}💻 می\u{200C}خواهم";
+        assert_eq!(
+            sanitize_output_text(input),
+            "ok 👩\u{200D}💻 می\u{200C}خواهم"
+        );
     }
 }

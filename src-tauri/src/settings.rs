@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ai::provider::ReasoningMode;
+use crate::ai::provider::{AiError, ReasoningMode};
 use crate::app_info::{CUSTOM_INSTRUCTION_MAX_CHARS, DEFAULT_HOTKEY, DEFAULT_MODEL};
 
 pub const SETTINGS_VERSION: u32 = 1;
@@ -26,6 +26,60 @@ pub struct Settings {
     pub dialect: String,
     pub recent_custom_instructions: Vec<String>,
     pub welcome_completed: bool,
+    pub key_health: KeyHealth,
+}
+
+/// A key that has worked keeps being treated as "couldn't verify right now" on a persistent 401
+/// until `KEY_REJECTED_AFTER_COUNT` such 401s, with no success between them, span at least
+/// `KEY_REJECTED_AFTER_SECS`. OpenRouter's false 401 bursts for a valid key clear within ~90 s.
+pub const KEY_REJECTED_AFTER_COUNT: u32 = 3;
+pub const KEY_REJECTED_AFTER_SECS: u64 = 5 * 60;
+
+/// What Redline has seen of the stored OpenRouter key; holds no part of the key itself.
+/// Reset whenever the stored key is replaced or removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyHealth {
+    /// OpenRouter accepted the stored key at least once.
+    pub worked: bool,
+    /// Persistent 401s since the last success.
+    pub unauthorized_count: u32,
+    /// Unix seconds of the first of those 401s.
+    pub first_unauthorized_at: Option<u64>,
+}
+
+impl KeyHealth {
+    /// Records the outcome of a request made with the stored key and returns the result to
+    /// report: a persistent 401 for a key that has worked becomes `AiError::KeyUnverified`
+    /// unless the `KEY_REJECTED_AFTER_*` rule says the key is no longer accepted.
+    pub fn record<T>(&mut self, result: Result<T, AiError>, now_secs: u64) -> Result<T, AiError> {
+        match result {
+            Ok(value) => {
+                *self = Self {
+                    worked: true,
+                    ..Self::default()
+                };
+                Ok(value)
+            }
+            Err(AiError::Unauthorized { message }) if self.worked => {
+                self.unauthorized_count = self.unauthorized_count.saturating_add(1);
+                // A first 401 "in the future" (the clock went back) restarts the window.
+                let first = match self.first_unauthorized_at {
+                    Some(first) if first <= now_secs => first,
+                    _ => *self.first_unauthorized_at.insert(now_secs),
+                };
+                if self.unauthorized_count >= KEY_REJECTED_AFTER_COUNT
+                    && now_secs.saturating_sub(first) >= KEY_REJECTED_AFTER_SECS
+                {
+                    *self = Self::default();
+                    Err(AiError::Unauthorized { message })
+                } else {
+                    Err(AiError::KeyUnverified { message })
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -43,6 +97,7 @@ impl Default for Settings {
             dialect: "american".to_string(),
             recent_custom_instructions: Vec::new(),
             welcome_completed: false,
+            key_health: KeyHealth::default(),
         }
     }
 }
@@ -215,6 +270,11 @@ mod tests {
             model: "openai/gpt-6-luna".to_string(),
             deny_data_collection: false,
             dialect: "british".to_string(),
+            key_health: KeyHealth {
+                worked: true,
+                unauthorized_count: 1,
+                first_unauthorized_at: Some(1_700_000_000),
+            },
             ..Settings::default()
         };
         save_to_path(&path, &original).expect("save settings");
@@ -249,6 +309,28 @@ mod tests {
         assert!(!path.exists());
         assert!(dir.join("settings.bad.json").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_health_restarts_the_401_window_when_the_clock_goes_back() {
+        let mut health = KeyHealth {
+            worked: true,
+            ..KeyHealth::default()
+        };
+        let mut code_at =
+            |now| health.record(Err::<(), _>(AiError::Unauthorized { message: None }), now);
+        // A 401 recorded while the clock was far ahead, then the clock is corrected.
+        assert_eq!(
+            code_at(4_000_000_000).unwrap_err().code(),
+            "ai_key_unverified"
+        );
+        let now = 1_800_000_000;
+        assert_eq!(code_at(now).unwrap_err().code(), "ai_key_unverified");
+        assert_eq!(code_at(now + 60).unwrap_err().code(), "ai_key_unverified");
+        assert_eq!(
+            code_at(now + KEY_REJECTED_AFTER_SECS).unwrap_err().code(),
+            "ai_unauthorized"
+        );
     }
 
     #[test]

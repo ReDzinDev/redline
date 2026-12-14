@@ -3,6 +3,11 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ai::prompts::sanitize_output_text;
+use crate::app_info::sanitize_log_value;
+
+const MAX_PROVIDER_MESSAGE_CHARS: usize = 256;
+
 /// Controls how reasoning is disabled (or minimized when mandatory) in OpenRouter requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "effort", rename_all = "snake_case")]
@@ -55,6 +60,9 @@ pub enum AiError {
     BadRequest { message: Option<String> },
     #[error("unauthorized (401)")]
     Unauthorized { message: Option<String> },
+    /// A persistent 401 for a key that has worked before; see `settings::KeyHealth`.
+    #[error("key could not be verified right now (401 for a key that worked before)")]
+    KeyUnverified { message: Option<String> },
     #[error("out of credits or key limit reached (402)")]
     PaymentRequired { message: Option<String> },
     #[error("request blocked (403)")]
@@ -89,6 +97,7 @@ impl AiError {
             Self::NoKey => "ai_no_key",
             Self::BadRequest { .. } => "ai_bad_request",
             Self::Unauthorized { .. } => "ai_unauthorized",
+            Self::KeyUnverified { .. } => "ai_key_unverified",
             Self::PaymentRequired { .. } => "ai_payment_required",
             Self::Forbidden { .. } => "ai_forbidden",
             Self::NoProvider { .. } => "ai_no_provider",
@@ -106,6 +115,7 @@ impl AiError {
         match self {
             Self::BadRequest { message }
             | Self::Unauthorized { message }
+            | Self::KeyUnverified { message }
             | Self::PaymentRequired { message }
             | Self::Forbidden { message }
             | Self::NoProvider { message }
@@ -128,16 +138,38 @@ impl AiError {
     }
 }
 
-/// Extracts OpenRouter's human-readable error message from a JSON response body, if present.
+/// Cleans a provider error message for the UI: each run of line breaks and tabs becomes one
+/// space, the characters `sanitize_output_text` strips (controls, BiDi, invisible tags) are
+/// removed, and the result is capped at `MAX_PROVIDER_MESSAGE_CHARS` characters.
+pub fn sanitize_provider_message(raw: &str) -> String {
+    let mut spaced = String::with_capacity(raw.len());
+    let mut after_break = false;
+    for ch in raw.chars() {
+        let is_break = matches!(
+            ch,
+            '\n' | '\r' | '\t' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        );
+        if !is_break {
+            spaced.push(ch);
+        } else if !after_break {
+            spaced.push(' ');
+        }
+        after_break = is_break;
+    }
+    sanitize_log_value(&sanitize_output_text(&spaced), MAX_PROVIDER_MESSAGE_CHARS)
+}
+
+/// Extracts OpenRouter's human-readable error message from a JSON response body, if present,
+/// cleaned with `sanitize_provider_message` like mid-stream error messages.
 pub fn extract_provider_message(body: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
     let msg = parsed
         .get("error")
         .and_then(|e| e.get("message").and_then(serde_json::Value::as_str))
         .or_else(|| parsed.get("message").and_then(serde_json::Value::as_str))
-        .map(str::trim)
+        .map(sanitize_provider_message)
         .filter(|s| !s.is_empty())?;
-    Some(msg.to_string())
+    Some(msg)
 }
 
 /// Maps an HTTP status code, response body, and optional `Retry-After` header into a typed `AiError`.
@@ -195,6 +227,44 @@ mod tests {
 
         let err = map_http_error(502, "", None);
         assert_eq!(err.code(), "ai_bad_gateway");
+    }
+
+    #[test]
+    fn provider_message_is_stripped_of_control_and_bidi_characters_and_capped() {
+        let err = map_http_error(
+            400,
+            r#"{"error":{"message":" a\u202eb\nc\u001b[31m "}}"#,
+            None,
+        );
+        assert_eq!(err.provider_message(), Some("ab c[31m"));
+
+        let long = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(5000));
+        let err = map_http_error(500, &long, None);
+        assert_eq!(err.provider_message().map(str::len), Some(256));
+
+        // The cap counts characters, not bytes.
+        let long = format!(r#"{{"error":{{"message":"{}"}}}}"#, "é".repeat(5000));
+        let err = map_http_error(500, &long, None);
+        assert_eq!(err.provider_message().map(|m| m.chars().count()), Some(256));
+
+        let err = map_http_error(400, r#"{"error":{"message":"\u0007\u202e"}}"#, None);
+        assert_eq!(err.provider_message(), None);
+    }
+
+    #[test]
+    fn provider_message_keeps_word_boundaries_and_drops_tag_characters() {
+        assert_eq!(
+            sanitize_provider_message("Invalid\r\n\r\nmodel\nID\u{2028}given"),
+            "Invalid model ID given"
+        );
+        assert_eq!(
+            sanitize_provider_message("\nBad\u{E0068}\u{E0069} key\n"),
+            "Bad key"
+        );
+        assert_eq!(
+            sanitize_provider_message("Rate\tlimit\t\r\n\texceeded"),
+            "Rate limit exceeded"
+        );
     }
 
     #[test]

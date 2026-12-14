@@ -170,7 +170,7 @@ export function PopupApp() {
           setResult((prev) => ({
             ...prev,
             status: "cut_off",
-            partialText: evt.partialText || prev.text,
+            partialText: evt.partialText,
             cutOffDetail: evt.detail,
           }));
           break;
