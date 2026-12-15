@@ -20,7 +20,8 @@ pub fn write_atomic_json(path: &Path, serialized: &str) -> std::io::Result<()> {
     }
 
     let mut last_err = None;
-    for attempt in 0..=RENAME_RETRY_DELAYS_MS.len() {
+    let mut delays = RENAME_RETRY_DELAYS_MS.iter().copied();
+    loop {
         match fs::rename(&tmp_path, path) {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -31,11 +32,15 @@ pub fn write_atomic_json(path: &Path, serialized: &str) -> std::io::Result<()> {
                     .raw_os_error()
                     .is_some_and(|code| code == 5 || code == 32);
 
-                if !retryable || attempt == RENAME_RETRY_DELAYS_MS.len() {
+                if !retryable {
                     last_err = Some(err);
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(RENAME_RETRY_DELAYS_MS[attempt]));
+                let Some(delay_ms) = delays.next() else {
+                    last_err = Some(err);
+                    break;
+                };
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
         }
     }
