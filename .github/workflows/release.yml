@@ -25,6 +25,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Verify version metadata
@@ -94,6 +95,12 @@ jobs:
 
       - name: Rust format check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Rust clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
       - name: Prepare optional Windows Authenticode signing
         shell: pwsh
@@ -181,13 +188,34 @@ jobs:
 
           $signature = (Get-Content -Raw $destSig).Trim()
           $downloadUrl = "https://github.com/$($env:REPO)/releases/download/v$($env:APP_VERSION)/$($installer.Name)"
+          $releaseNotes = ""
+          try {
+            $tagName = "v$($env:APP_VERSION)"
+            $tagAnnotation = (git tag -l --format="%(contents)" $tagName 2>$null | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($tagAnnotation)) {
+              $releaseNotes = $tagAnnotation
+            } else {
+              $prevTag = (git describe --tags --abbrev=0 "$tagName^" 2>$null | Out-String).Trim()
+              if (-not [string]::IsNullOrWhiteSpace($prevTag)) {
+                $releaseNotes = (git log --no-merges --pretty=format:"- %s" "$prevTag..HEAD" 2>$null | Out-String).Trim()
+              }
+            }
+          } catch {
+            $releaseNotes = ""
+          }
+          if ([string]::IsNullOrWhiteSpace($releaseNotes)) {
+            $releaseNotes = "Redline v$($env:APP_VERSION) — see full release notes on GitHub."
+          } elseif ($releaseNotes.Length -gt 1500) {
+            $releaseNotes = $releaseNotes.Substring(0, 1497) + "..."
+          }
+
           $platformEntry = @{
             signature = $signature
             url = $downloadUrl
           }
           $manifest = @{
             version = $env:APP_VERSION
-            notes = "See full release notes on GitHub."
+            notes = $releaseNotes
             pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = @{
               "windows-x86_64" = $platformEntry
