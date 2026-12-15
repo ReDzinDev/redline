@@ -19,9 +19,8 @@ pub fn write_atomic_json(path: &Path, serialized: &str) -> std::io::Result<()> {
         file.sync_all()?;
     }
 
-    let mut last_err = None;
     let mut delays = RENAME_RETRY_DELAYS_MS.iter().copied();
-    loop {
+    let err = loop {
         match fs::rename(&tmp_path, path) {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -33,20 +32,18 @@ pub fn write_atomic_json(path: &Path, serialized: &str) -> std::io::Result<()> {
                     .is_some_and(|code| code == 5 || code == 32);
 
                 if !retryable {
-                    last_err = Some(err);
-                    break;
+                    break err;
                 }
                 let Some(delay_ms) = delays.next() else {
-                    last_err = Some(err);
-                    break;
+                    break err;
                 };
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
         }
-    }
+    };
 
     let _ = fs::remove_file(&tmp_path);
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+    Err(err)
 }
 
 #[cfg(test)]
