@@ -508,24 +508,25 @@ mod tests {
     #[test]
     fn disabled_rules_suppress_specific_rule_persistently() {
         let engine = GrammarEngine::new("american", Vec::new(), Vec::new());
-        let before = engine.lint("The quick brown fox fox jumped.", 1);
+        let before = engine.lint("Please review this this sentence.", 1);
         let repeat_lint = before
             .lints
             .iter()
-            .find(|l| l.flagged.eq_ignore_ascii_case("fox fox"))
+            .find(|l| l.flagged.eq_ignore_ascii_case("this this"))
             .expect("expected repeated word lint");
         let rule_name = repeat_lint
             .rule_name
             .clone()
             .expect("rule_name should be populated");
+        assert_eq!(rule_name, "RepeatedWords");
 
         engine.set_disabled_rules(vec![rule_name]);
-        let after = engine.lint("The quick brown fox fox jumped.", 2);
+        let after = engine.lint("Please review this this sentence.", 2);
         assert!(
             !after
                 .lints
                 .iter()
-                .any(|l| l.flagged.eq_ignore_ascii_case("fox fox"))
+                .any(|l| l.flagged.eq_ignore_ascii_case("this this"))
         );
     }
 
