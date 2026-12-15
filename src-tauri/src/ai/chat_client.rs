@@ -1,17 +1,26 @@
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::ai::provider::{
-    AiError, ChatRequest, Completion, Provider, ReasoningMode, map_http_error,
+    AiError, ChatRequest, Completion, Provider, ProviderKind, ReasoningMode, map_http_error,
 };
-use crate::ai::sse::SseParser;
+use crate::ai::sse::{AnthropicSseParser, SseParser};
+use crate::app_info::sanitize_log_value;
 use crate::dto::KeyTestResultDto;
 
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
+pub const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCAL_DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Waits before re-sending a request that OpenRouter answered with 401.
@@ -27,16 +36,112 @@ const UNAUTHORIZED_RETRY_DELAYS: [Duration; 2] =
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_KEY_BODY_BYTES: usize = 64 * 1024;
 const MAX_MODELS_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOCAL_MODELS: usize = 200;
 
-/// OpenAI-compatible streaming client configured by URL, headers, and extra body fields.
-/// Configured for OpenRouter in Phase 1; covers OpenAI, Groq, Gemini, LM Studio and Ollama later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireFormat {
+    OpenAiCompat,
+    Anthropic,
+}
+
+#[derive(Debug, Clone)]
+enum AuthHeader {
+    None,
+    Bearer(String),
+    AnthropicKey(String),
+}
+
+/// Multi-provider streaming client supporting OpenRouter, direct OpenAI / Anthropic / Gemini,
+/// and strict loopback-only Ollama / LM Studio endpoints.
 #[derive(Clone)]
 pub struct ChatClient {
     client: reqwest::Client,
+    provider: ProviderKind,
+    wire_format: WireFormat,
     base_url: String,
-    api_key: String,
+    auth: AuthHeader,
     extra_headers: Vec<(String, String)>,
     extra_body: Map<String, Value>,
+    idle_timeout: Duration,
+}
+
+fn cloud_http_client() -> Result<reqwest::Client, AiError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(DATA_IDLE_TIMEOUT)
+                .timeout(TOTAL_REQUEST_TIMEOUT)
+                .build()
+                .map_err(|err| err.to_string())
+        })
+        .clone()
+        .map_err(|msg| AiError::TimeoutOrNetwork { message: Some(msg) })
+}
+
+fn local_http_client() -> Result<reqwest::Client, AiError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(LOCAL_CONNECT_TIMEOUT)
+                .read_timeout(LOCAL_DATA_IDLE_TIMEOUT)
+                .timeout(TOTAL_REQUEST_TIMEOUT)
+                .build()
+                .map_err(|err| err.to_string())
+        })
+        .clone()
+        .map_err(|msg| AiError::TimeoutOrNetwork { message: Some(msg) })
+}
+
+/// Validates and normalizes a local LLM base URL, enforcing strict loopback-only HTTP
+/// (`127.0.0.1`, `localhost`, or `[::1]`) with no userinfo, query, or fragment to eliminate SSRF.
+/// Automatically appends `/v1` when the path is empty or `/`.
+pub fn validate_local_base_url(raw: &str) -> Result<String, AiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(AiError::BadRequest {
+            message: Some("Local server URL must be a valid loopback address".to_string()),
+        });
+    }
+    let mut url = reqwest::Url::parse(trimmed).map_err(|_| AiError::BadRequest {
+        message: Some("Invalid local server URL".to_string()),
+    })?;
+    if url.scheme() != "http" {
+        return Err(AiError::BadRequest {
+            message: Some("Local server URL must use http:// on localhost".to_string()),
+        });
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(AiError::BadRequest {
+            message: Some(
+                "Local server URL cannot include credentials or query parameters".to_string(),
+            ),
+        });
+    }
+    let is_loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !is_loopback {
+        return Err(AiError::BadRequest {
+            message: Some(
+                "Local server URL must point to localhost, 127.0.0.1, or [::1]".to_string(),
+            ),
+        });
+    }
+    let path = url.path().trim_end_matches('/');
+    if path.is_empty() {
+        url.set_path("/v1");
+    } else {
+        url.set_path(path);
+    }
+    Ok(url.to_string().trim_end_matches('/').to_string())
 }
 
 impl ChatClient {
@@ -45,7 +150,7 @@ impl ChatClient {
         deny_data_collection: bool,
         require_zdr: bool,
     ) -> Result<Self, AiError> {
-        let client = build_http_client()?;
+        let client = cloud_http_client()?;
         let mut extra_body = Map::new();
         let mut provider = Map::new();
         if deny_data_collection {
@@ -60,16 +165,87 @@ impl ChatClient {
 
         Ok(Self {
             client,
+            provider: ProviderKind::OpenRouter,
+            wire_format: WireFormat::OpenAiCompat,
             base_url: OPENROUTER_BASE_URL.to_string(),
-            api_key,
+            auth: AuthHeader::Bearer(api_key),
             extra_headers: vec![("X-OpenRouter-Title".to_string(), "Redline".to_string())],
             extra_body,
+            idle_timeout: DATA_IDLE_TIMEOUT,
         })
     }
 
-    /// Builds the OpenAI-compatible streaming JSON payload.
+    pub fn openai(api_key: String) -> Result<Self, AiError> {
+        Ok(Self {
+            client: cloud_http_client()?,
+            provider: ProviderKind::OpenAi,
+            wire_format: WireFormat::OpenAiCompat,
+            base_url: OPENAI_BASE_URL.to_string(),
+            auth: AuthHeader::Bearer(api_key),
+            extra_headers: Vec::new(),
+            extra_body: Map::new(),
+            idle_timeout: DATA_IDLE_TIMEOUT,
+        })
+    }
+
+    pub fn anthropic(api_key: String) -> Result<Self, AiError> {
+        Ok(Self {
+            client: cloud_http_client()?,
+            provider: ProviderKind::Anthropic,
+            wire_format: WireFormat::Anthropic,
+            base_url: ANTHROPIC_BASE_URL.to_string(),
+            auth: AuthHeader::AnthropicKey(api_key),
+            extra_headers: vec![(
+                "anthropic-version".to_string(),
+                ANTHROPIC_VERSION.to_string(),
+            )],
+            extra_body: Map::new(),
+            idle_timeout: DATA_IDLE_TIMEOUT,
+        })
+    }
+
+    pub fn gemini(api_key: String) -> Result<Self, AiError> {
+        Ok(Self {
+            client: cloud_http_client()?,
+            provider: ProviderKind::Gemini,
+            wire_format: WireFormat::OpenAiCompat,
+            base_url: GEMINI_OPENAI_BASE_URL.to_string(),
+            auth: AuthHeader::Bearer(api_key),
+            extra_headers: Vec::new(),
+            extra_body: Map::new(),
+            idle_timeout: DATA_IDLE_TIMEOUT,
+        })
+    }
+
+    pub fn local(provider: ProviderKind, base_url: &str) -> Result<Self, AiError> {
+        let validated = validate_local_base_url(base_url)?;
+        Ok(Self {
+            client: local_http_client()?,
+            provider,
+            wire_format: WireFormat::OpenAiCompat,
+            base_url: validated,
+            auth: AuthHeader::None,
+            extra_headers: Vec::new(),
+            extra_body: Map::new(),
+            idle_timeout: LOCAL_DATA_IDLE_TIMEOUT,
+        })
+    }
+
+    /// Builds the streaming JSON payload for either OpenAI-compatible or Anthropic `/v1/messages`.
     /// Deliberately omits `temperature` (unsupported by Haiku 5.5 and GPT-6 Luna).
     pub fn build_request_body(&self, req: &ChatRequest) -> Value {
+        if self.wire_format == WireFormat::Anthropic {
+            return json!({
+                "model": req.model,
+                "system": req.system,
+                "messages": [
+                    { "role": "user", "content": req.user }
+                ],
+                "stream": true,
+                "max_tokens": req.max_tokens,
+            });
+        }
+
         let mut body = Map::new();
         body.insert("model".to_string(), json!(req.model));
         body.insert(
@@ -82,16 +258,18 @@ impl ChatClient {
         body.insert("stream".to_string(), json!(true));
         body.insert("max_tokens".to_string(), json!(req.max_tokens));
 
-        match &req.reasoning {
-            ReasoningMode::Omit => {}
-            ReasoningMode::EffortNone => {
-                body.insert("reasoning".to_string(), json!({ "effort": "none" }));
-            }
-            ReasoningMode::Disabled => {
-                body.insert("reasoning".to_string(), json!({ "enabled": false }));
-            }
-            ReasoningMode::LowestEffort(effort) => {
-                body.insert("reasoning".to_string(), json!({ "effort": effort }));
+        if self.provider == ProviderKind::OpenRouter {
+            match &req.reasoning {
+                ReasoningMode::Omit => {}
+                ReasoningMode::EffortNone => {
+                    body.insert("reasoning".to_string(), json!({ "effort": "none" }));
+                }
+                ReasoningMode::Disabled => {
+                    body.insert("reasoning".to_string(), json!({ "enabled": false }));
+                }
+                ReasoningMode::LowestEffort(effort) => {
+                    body.insert("reasoning".to_string(), json!({ "effort": effort }));
+                }
             }
         }
 
@@ -101,24 +279,31 @@ impl ChatClient {
 
         Value::Object(body)
     }
-}
 
-fn build_http_client() -> Result<reqwest::Client, AiError> {
-    reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(DATA_IDLE_TIMEOUT)
-        .timeout(TOTAL_REQUEST_TIMEOUT)
-        .build()
-        .map_err(|err| AiError::TimeoutOrNetwork {
-            message: Some(err.to_string()),
-        })
+    fn apply_auth_and_headers(
+        &self,
+        mut builder: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        match &self.auth {
+            AuthHeader::None => {}
+            AuthHeader::Bearer(key) => {
+                builder = builder.bearer_auth(key);
+            }
+            AuthHeader::AnthropicKey(key) => {
+                builder = builder.header("x-api-key", key);
+            }
+        }
+        for (name, value) in &self.extra_headers {
+            builder = builder.header(name, value);
+        }
+        builder
+    }
 }
 
 /// Sends the request `build` produces, re-sending it after each `UNAUTHORIZED_RETRY_DELAYS`
 /// pause while the answer is 401. Nothing has been streamed or billed at that point.
 async fn send_retrying_unauthorized(
+    retry_401: bool,
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, AiError> {
     let mut delays = UNAUTHORIZED_RETRY_DELAYS.iter();
@@ -129,7 +314,8 @@ async fn send_retrying_unauthorized(
             .map_err(|err| AiError::TimeoutOrNetwork {
                 message: Some(err.to_string()),
             })?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        if retry_401
+            && response.status() == reqwest::StatusCode::UNAUTHORIZED
             && let Some(delay) = delays.next()
         {
             tokio::time::sleep(*delay).await;
@@ -174,20 +360,17 @@ impl Provider for ChatClient {
         req: ChatRequest,
         mut on_delta: impl FnMut(&str) + Send,
     ) -> Result<Completion, AiError> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let endpoint = match self.wire_format {
+            WireFormat::OpenAiCompat => "chat/completions",
+            WireFormat::Anthropic => "messages",
+        };
+        let url = format!("{}/{}", self.base_url.trim_end_matches('/'), endpoint);
         let body = self.build_request_body(&req);
+        let retry_401 = self.provider == ProviderKind::OpenRouter;
 
-        let mut response = send_retrying_unauthorized(|| {
-            let mut builder = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&body);
-
-            for (name, value) in &self.extra_headers {
-                builder = builder.header(name, value);
-            }
-            builder
+        let mut response = send_retrying_unauthorized(retry_401, || {
+            let builder = self.client.post(&url).json(&body);
+            self.apply_auth_and_headers(builder)
         })
         .await?;
 
@@ -206,31 +389,61 @@ impl Provider for ChatClient {
             ));
         }
 
-        let mut parser = SseParser::new(req.model);
-        let mut last_data_at = Instant::now();
+        let completion = match self.wire_format {
+            WireFormat::OpenAiCompat => {
+                let mut parser = SseParser::new(req.model);
+                let mut last_data_at = Instant::now();
 
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| AiError::TimeoutOrNetwork {
-                message: Some(err.to_string()),
-            })?
-        {
-            let feed_status = parser.feed(&chunk, &mut on_delta)?;
-            if feed_status.saw_data {
-                last_data_at = Instant::now();
-            } else if last_data_at.elapsed() > DATA_IDLE_TIMEOUT {
-                return Err(AiError::TimeoutOrNetwork {
-                    message: Some("Timed out waiting for model tokens".to_string()),
-                });
+                while let Some(chunk) =
+                    response
+                        .chunk()
+                        .await
+                        .map_err(|err| AiError::TimeoutOrNetwork {
+                            message: Some(err.to_string()),
+                        })?
+                {
+                    let feed_status = parser.feed(&chunk, &mut on_delta)?;
+                    if feed_status.saw_data {
+                        last_data_at = Instant::now();
+                    } else if last_data_at.elapsed() > self.idle_timeout {
+                        return Err(AiError::TimeoutOrNetwork {
+                            message: Some("Timed out waiting for model tokens".to_string()),
+                        });
+                    }
+                    if feed_status.done {
+                        break;
+                    }
+                }
+                parser.finish(&mut on_delta)?
             }
+            WireFormat::Anthropic => {
+                let mut parser = AnthropicSseParser::new(req.model);
+                let mut last_data_at = Instant::now();
 
-            if feed_status.done {
-                break;
+                while let Some(chunk) =
+                    response
+                        .chunk()
+                        .await
+                        .map_err(|err| AiError::TimeoutOrNetwork {
+                            message: Some(err.to_string()),
+                        })?
+                {
+                    let feed_status = parser.feed(&chunk, &mut on_delta)?;
+                    if feed_status.saw_data {
+                        last_data_at = Instant::now();
+                    } else if last_data_at.elapsed() > self.idle_timeout {
+                        return Err(AiError::TimeoutOrNetwork {
+                            message: Some("Timed out waiting for model tokens".to_string()),
+                        });
+                    }
+                    if feed_status.done {
+                        break;
+                    }
+                }
+                parser.finish(&mut on_delta)?
             }
-        }
+        };
 
-        let completion = parser.finish(&mut on_delta)?;
         if !completion.complete {
             return Err(AiError::CutOff);
         }
@@ -269,8 +482,145 @@ pub async fn test_openrouter_key(api_key: &str) -> Result<KeyTestResultDto, AiEr
         return Err(AiError::NoKey);
     }
 
-    let client = build_http_client()?;
+    let client = cloud_http_client()?;
     fetch_key_info(&client, OPENROUTER_BASE_URL, trimmed).await
+}
+
+/// Tests credentials or local server reachability for any supported provider.
+pub async fn test_provider_connection(
+    provider: ProviderKind,
+    api_key: Option<&str>,
+    local_base_url: Option<&str>,
+) -> Result<KeyTestResultDto, AiError> {
+    match provider {
+        ProviderKind::OpenRouter => {
+            let key = api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(AiError::NoKey)?;
+            test_openrouter_key(key).await
+        }
+        ProviderKind::OpenAi | ProviderKind::Gemini => {
+            let key = api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(AiError::NoKey)?;
+            let base = if provider == ProviderKind::OpenAi {
+                OPENAI_BASE_URL
+            } else {
+                GEMINI_OPENAI_BASE_URL
+            };
+            let client = cloud_http_client()?;
+            let url = format!("{base}/models");
+            let response = client
+                .get(&url)
+                .bearer_auth(key)
+                .send()
+                .await
+                .map_err(|err| AiError::TimeoutOrNetwork {
+                    message: Some(err.to_string()),
+                })?;
+            check_non_success(response).await?;
+            Ok(KeyTestResultDto {
+                label: Some(provider.display_name().to_string()),
+                limit_remaining: None,
+                usage_daily: None,
+                usage_weekly: None,
+                usage_monthly: None,
+            })
+        }
+        ProviderKind::Anthropic => {
+            let key = api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(AiError::NoKey)?;
+            let client = cloud_http_client()?;
+            let url = format!("{ANTHROPIC_BASE_URL}/models");
+            let response = client
+                .get(&url)
+                .header("x-api-key", key)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .send()
+                .await
+                .map_err(|err| AiError::TimeoutOrNetwork {
+                    message: Some(err.to_string()),
+                })?;
+            check_non_success(response).await?;
+            Ok(KeyTestResultDto {
+                label: Some(provider.display_name().to_string()),
+                limit_remaining: None,
+                usage_daily: None,
+                usage_weekly: None,
+                usage_monthly: None,
+            })
+        }
+        ProviderKind::Ollama | ProviderKind::LmStudio => {
+            let base = local_base_url.unwrap_or("");
+            let models = list_local_models(base).await?;
+            let count = models.len();
+            let suffix = if count == 1 { "model" } else { "models" };
+            Ok(KeyTestResultDto {
+                label: Some(format!("{} ({count} {suffix})", provider.display_name())),
+                limit_remaining: None,
+                usage_daily: None,
+                usage_weekly: None,
+                usage_monthly: None,
+            })
+        }
+    }
+}
+
+/// Fetches available model IDs from a local loopback OpenAI-compatible server (Ollama / LM Studio).
+pub async fn list_local_models(base_url: &str) -> Result<Vec<String>, AiError> {
+    let validated = validate_local_base_url(base_url)?;
+    let client = local_http_client()?;
+    let url = format!("{validated}/models");
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|err| AiError::TimeoutOrNetwork {
+            message: Some(err.to_string()),
+        })?;
+    let response = check_non_success(response).await?;
+    let body = read_bounded_bytes(response, MAX_MODELS_BODY_BYTES).await?;
+    let parsed: ModelsListEnvelope =
+        serde_json::from_slice(&body).map_err(|err| AiError::TimeoutOrNetwork {
+            message: Some(format!(
+                "Invalid local models response ({:?})",
+                err.classify()
+            )),
+        })?;
+
+    let mut ids: Vec<String> = parsed
+        .data
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .map(|id| sanitize_log_value(id, 128))
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids.truncate(MAX_LOCAL_MODELS);
+    Ok(ids)
+}
+
+async fn check_non_success(response: reqwest::Response) -> Result<reqwest::Response, AiError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let body = read_bounded_error_text(response).await;
+    Err(map_http_error(
+        status.as_u16(),
+        &body,
+        retry_after.as_deref(),
+    ))
 }
 
 async fn fetch_key_info(
@@ -279,7 +629,7 @@ async fn fetch_key_info(
     api_key: &str,
 ) -> Result<KeyTestResultDto, AiError> {
     let url = format!("{base_url}/key");
-    let response = send_retrying_unauthorized(|| {
+    let response = send_retrying_unauthorized(true, || {
         client
             .get(&url)
             .bearer_auth(api_key)
@@ -287,21 +637,7 @@ async fn fetch_key_info(
     })
     .await?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        let body = read_bounded_error_text(response).await;
-        return Err(map_http_error(
-            status.as_u16(),
-            &body,
-            retry_after.as_deref(),
-        ));
-    }
-
+    let response = check_non_success(response).await?;
     let body = read_bounded_bytes(response, MAX_KEY_BODY_BYTES).await?;
     let parsed: OpenRouterKeyEnvelope =
         serde_json::from_slice(&body).map_err(|err| AiError::TimeoutOrNetwork {
@@ -345,9 +681,9 @@ pub async fn validate_custom_model(
         });
     }
 
-    let client = build_http_client()?;
+    let client = cloud_http_client()?;
     let url = format!("{OPENROUTER_BASE_URL}/models");
-    let response = send_retrying_unauthorized(|| {
+    let response = send_retrying_unauthorized(true, || {
         let mut req = client.get(&url).header("X-OpenRouter-Title", "Redline");
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
@@ -356,21 +692,7 @@ pub async fn validate_custom_model(
     })
     .await?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        let body = read_bounded_error_text(response).await;
-        return Err(map_http_error(
-            status.as_u16(),
-            &body,
-            retry_after.as_deref(),
-        ));
-    }
-
+    let response = check_non_success(response).await?;
     let body = read_bounded_bytes(response, MAX_MODELS_BODY_BYTES).await?;
     let parsed: ModelsListEnvelope =
         serde_json::from_slice(&body).map_err(|err| AiError::TimeoutOrNetwork {
@@ -399,6 +721,60 @@ mod tests {
     use crate::ai::models::{CURATED_MODELS, reasoning_mode_for_model};
     use crate::ai::prompts::{Action, build_prompt, postprocess_reply};
     use crate::settings::{KEY_REJECTED_AFTER_SECS, KeyHealth};
+
+    #[test]
+    fn loopback_validator_allows_localhost_only_and_blocks_ssrf() {
+        assert_eq!(
+            validate_local_base_url("http://127.0.0.1:11434").expect("127.0.0.1"),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            validate_local_base_url("http://localhost:1234/v1/").expect("localhost"),
+            "http://localhost:1234/v1"
+        );
+        assert_eq!(
+            validate_local_base_url("http://[::1]:11434/v1").expect("ipv6 loopback"),
+            "http://[::1]:11434/v1"
+        );
+
+        for bad in [
+            "",
+            "https://127.0.0.1:11434/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://192.168.1.50:11434/v1",
+            "http://localhost.evil.com:11434/v1",
+            "http://user:pass@127.0.0.1:11434/v1",
+            "http://127.0.0.1:11434/v1?foo=bar",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(
+                validate_local_base_url(bad).is_err(),
+                "expected local URL to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_request_builder_uses_top_level_system_and_omits_reasoning() {
+        let client = ChatClient::anthropic("sk-ant-test".to_string()).expect("anthropic client");
+        let req = ChatRequest {
+            model: "claude-haiku-4-5".to_string(),
+            system: "sys prompt".to_string(),
+            user: "usr text".to_string(),
+            max_tokens: 1024,
+            reasoning: ReasoningMode::EffortNone,
+        };
+        let body = client.build_request_body(&req);
+        assert_eq!(body.get("model"), Some(&json!("claude-haiku-4-5")));
+        assert_eq!(body.get("system"), Some(&json!("sys prompt")));
+        assert_eq!(
+            body.get("messages"),
+            Some(&json!([{ "role": "user", "content": "usr text" }]))
+        );
+        assert_eq!(body.get("stream"), Some(&json!(true)));
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("provider").is_none());
+    }
 
     #[test]
     fn request_builder_sets_reasoning_privacy_and_omits_temperature() {
@@ -614,10 +990,13 @@ mod tests {
         ]);
         let client = ChatClient {
             client: reqwest::Client::new(),
+            provider: ProviderKind::OpenRouter,
+            wire_format: WireFormat::OpenAiCompat,
             base_url,
-            api_key: "test-key".to_string(),
+            auth: AuthHeader::Bearer("test-key".to_string()),
             extra_headers: Vec::new(),
             extra_body: Map::new(),
+            idle_timeout: DATA_IDLE_TIMEOUT,
         };
         let req = ChatRequest {
             model: "anthropic/claude-haiku-5.5".to_string(),
@@ -635,6 +1014,60 @@ mod tests {
         assert_eq!(completion.text, "Hi");
         assert_eq!(streamed, "Hi");
         assert_eq!(server.join().expect("server"), 2);
+    }
+
+    #[test]
+    fn anthropic_stream_parses_native_messages_sse() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Clean\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base_url, server) = mock_server(vec![http_response("200 OK", sse)]);
+        let client = ChatClient {
+            client: reqwest::Client::new(),
+            provider: ProviderKind::Anthropic,
+            wire_format: WireFormat::Anthropic,
+            base_url,
+            auth: AuthHeader::AnthropicKey("sk-ant-test".to_string()),
+            extra_headers: vec![(
+                "anthropic-version".to_string(),
+                ANTHROPIC_VERSION.to_string(),
+            )],
+            extra_body: Map::new(),
+            idle_timeout: DATA_IDLE_TIMEOUT,
+        };
+        let req = ChatRequest {
+            model: "claude-haiku-4-5".to_string(),
+            system: "sys".to_string(),
+            user: "usr".to_string(),
+            max_tokens: 64,
+            reasoning: ReasoningMode::Omit,
+        };
+
+        let mut streamed = String::new();
+        let completion =
+            tauri::async_runtime::block_on(client.stream(req, |d| streamed.push_str(d)))
+                .expect("anthropic stream ok");
+
+        assert_eq!(completion.text, "Clean");
+        assert_eq!(streamed, "Clean");
+        assert_eq!(server.join().expect("server"), 1);
+    }
+
+    #[test]
+    fn local_models_discovery_fetches_and_sanitizes_loopback_list() {
+        let body = r#"{"data":[{"id":"qwen2.5:7b"},{"id":"llama3.2"},{"id":"llama3.2"}]}"#;
+        let (base_url, server) = mock_server(vec![http_response("200 OK", body)]);
+        let models =
+            tauri::async_runtime::block_on(list_local_models(&base_url)).expect("local models");
+        assert_eq!(models, vec!["llama3.2", "qwen2.5:7b"]);
+        assert_eq!(server.join().expect("server"), 1);
     }
 
     /// Runs `checks` key tests, each answered with 401 on every retry, recording each outcome in

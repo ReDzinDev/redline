@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::app_info::POPUP_MAX_INPUT_CHARS;
+use crate::app_info::{EDITOR_MAX_INPUT_CHARS, POPUP_MAX_INPUT_CHARS};
 use crate::platform::{clipboard, focus, input, uia};
 
 const MODIFIER_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -41,7 +41,11 @@ pub enum CaptureError {
     #[error("no text selected")]
     NothingSelected,
     #[error("selection exceeds popup character limit ({char_count} chars)")]
-    SelectionTooLong { char_count: usize },
+    SelectionTooLong {
+        char_count: usize,
+        /// Captured text (when within `EDITOR_MAX_INPUT_CHARS`) so "Open in full editor" preloads it.
+        text: Option<String>,
+    },
     #[error("clipboard is busy")]
     ClipboardBusy,
     #[error("platform worker stopped")]
@@ -335,7 +339,7 @@ fn run_capture(
 
     // 1. Try UI Automation on the focused element (never touching clipboard) unless skipped.
     if !focus::should_skip_uia(&target.process_name)
-        && let Some(text) = uia_reader.read_focused_selection(POPUP_MAX_INPUT_CHARS)
+        && let Some(text) = uia_reader.read_focused_selection(EDITOR_MAX_INPUT_CHARS)
         && !text.is_empty()
     {
         return validate_captured(target, text, CaptureMethod::Uia);
@@ -385,7 +389,7 @@ fn run_capture(
     }
 
     let read_res = if seq_changed && !cancel.load(Ordering::SeqCst) {
-        clipboard::read_unicode_text(POPUP_MAX_INPUT_CHARS).map_err(map_clip_err)
+        clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS).map_err(map_clip_err)
     } else {
         Ok(None)
     };
@@ -409,7 +413,11 @@ fn validate_captured(
 ) -> Result<CapturedSelection, CaptureError> {
     let char_count = text.chars().count();
     if char_count > POPUP_MAX_INPUT_CHARS {
-        return Err(CaptureError::SelectionTooLong { char_count });
+        let editor_draft = (char_count <= EDITOR_MAX_INPUT_CHARS).then_some(text);
+        return Err(CaptureError::SelectionTooLong {
+            char_count,
+            text: editor_draft,
+        });
     }
     Ok(CapturedSelection {
         target,
@@ -491,9 +499,10 @@ fn run_paste(
 fn map_clip_err(err: clipboard::ClipboardError) -> CaptureError {
     match err {
         clipboard::ClipboardError::Busy => CaptureError::ClipboardBusy,
-        clipboard::ClipboardError::TooLarge { char_count } => {
-            CaptureError::SelectionTooLong { char_count }
-        }
+        clipboard::ClipboardError::TooLarge { char_count } => CaptureError::SelectionTooLong {
+            char_count,
+            text: None,
+        },
         clipboard::ClipboardError::Os(msg) => CaptureError::Failed(msg),
     }
 }

@@ -4,9 +4,99 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ai::prompts::sanitize_output_text;
-use crate::app_info::sanitize_log_value;
+use crate::app_info::{
+    DEFAULT_MODEL, KEYRING_ANTHROPIC_USER, KEYRING_GEMINI_USER, KEYRING_OPENAI_USER,
+    KEYRING_OPENROUTER_USER, sanitize_log_value,
+};
 
 const MAX_PROVIDER_MESSAGE_CHARS: usize = 256;
+
+/// Supported LLM backends. OpenRouter stays the default; direct and local loopback providers
+/// share `ChatClient` and Redline's prompt/postprocessing pipeline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    OpenRouter,
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Ollama,
+    LmStudio,
+}
+
+impl ProviderKind {
+    pub const ALL: [Self; 6] = [
+        Self::OpenRouter,
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::Ollama,
+        Self::LmStudio,
+    ];
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => Self::OpenAi,
+            "anthropic" => Self::Anthropic,
+            "gemini" => Self::Gemini,
+            "ollama" => Self::Ollama,
+            "lmstudio" => Self::LmStudio,
+            _ => Self::OpenRouter,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Ollama => "ollama",
+            Self::LmStudio => "lmstudio",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Google Gemini",
+            Self::Ollama => "Ollama (Local)",
+            Self::LmStudio => "LM Studio (Local)",
+        }
+    }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Ollama | Self::LmStudio)
+    }
+
+    pub fn requires_api_key(self) -> bool {
+        !self.is_local()
+    }
+
+    pub fn keyring_user(self) -> Option<&'static str> {
+        match self {
+            Self::OpenRouter => Some(KEYRING_OPENROUTER_USER),
+            Self::OpenAi => Some(KEYRING_OPENAI_USER),
+            Self::Anthropic => Some(KEYRING_ANTHROPIC_USER),
+            Self::Gemini => Some(KEYRING_GEMINI_USER),
+            Self::Ollama | Self::LmStudio => None,
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenRouter => DEFAULT_MODEL,
+            Self::OpenAi => "gpt-4.1-mini",
+            Self::Anthropic => "claude-haiku-4-5",
+            Self::Gemini => "gemini-2.5-flash-lite",
+            Self::Ollama => "llama3.2",
+            Self::LmStudio => "local-model",
+        }
+    }
+}
 
 /// Controls how reasoning is disabled (or minimized when mandatory) in OpenRouter requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,14 +249,18 @@ pub fn sanitize_provider_message(raw: &str) -> String {
     sanitize_log_value(&sanitize_output_text(&spaced), MAX_PROVIDER_MESSAGE_CHARS)
 }
 
-/// Extracts OpenRouter's human-readable error message from a JSON response body, if present,
+/// Extracts a provider's human-readable error message from a JSON response body, if present,
 /// cleaned with `sanitize_provider_message` like mid-stream error messages.
 pub fn extract_provider_message(body: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
-    let msg = parsed
+    let root = parsed
+        .as_array()
+        .and_then(|arr| arr.first())
+        .unwrap_or(&parsed);
+    let msg = root
         .get("error")
         .and_then(|e| e.get("message").and_then(serde_json::Value::as_str))
-        .or_else(|| parsed.get("message").and_then(serde_json::Value::as_str))
+        .or_else(|| root.get("message").and_then(serde_json::Value::as_str))
         .map(sanitize_provider_message)
         .filter(|s| !s.is_empty())?;
     Some(msg)

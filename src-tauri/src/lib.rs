@@ -6,8 +6,10 @@ mod dto;
 mod grammar;
 mod history;
 mod platform;
+mod popup_state;
 mod secrets;
 mod settings;
+mod storage;
 mod tray;
 mod usage;
 mod windows_mgr;
@@ -17,7 +19,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_autostart::MacosLauncher;
@@ -25,16 +27,15 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 
 use crate::ai::prompts::{LineEnding, normalize_line_endings};
-use crate::app_info::{DEFAULT_HOTKEY, WINDOW_MAIN, WINDOW_POPUP, sanitize_log_value};
-use crate::capture::PlatformWorker;
+use crate::app_info::{DEFAULT_HOTKEY, WINDOW_POPUP, sanitize_log_value};
+use crate::capture::{CaptureError, PlatformWorker};
 use crate::dto::{PendingEditorDraft, PopupSessionEvent};
 use crate::grammar::GrammarEngine;
 use crate::history::HistoryStore;
 use crate::platform::focus::TargetWindow;
+use crate::popup_state::{BlurAction, PopupLifecycle};
 use crate::settings::Settings;
 use crate::usage::UsageStore;
-
-const BLUR_DISMISS_GRACE: Duration = Duration::from_millis(350);
 
 /// Holds the active inline capture target for the currently open popup session,
 /// correlated to `session_id` so stale or raced accepts cannot target another window.
@@ -48,14 +49,12 @@ pub struct ActiveCapture {
 pub struct AppState {
     pub quitting: AtomicBool,
     pub hotkey_paused: AtomicBool,
-    pub popup_visible: AtomicBool,
-    pub popup_capturing: AtomicBool,
-    pub popup_minimized: AtomicBool,
-    pub popup_pending_expand: Mutex<Option<bool>>,
-    pub popup_activated_at: Mutex<Option<Instant>>,
+    pub popup: Mutex<PopupLifecycle>,
     pub session_counter: AtomicU64,
     pub active_capture: Mutex<Option<ActiveCapture>>,
     pub pending_editor_draft: Mutex<Option<PendingEditorDraft>>,
+    pub pending_too_long_draft: Mutex<Option<PendingEditorDraft>>,
+    pub pending_main_tab: Mutex<Option<String>>,
     pub inflight_rewrites: Mutex<HashMap<String, (u64, tauri::async_runtime::JoinHandle<()>)>>,
     pub latest_lint_req: Mutex<HashMap<String, u64>>,
     pub settings: Mutex<Settings>,
@@ -70,39 +69,19 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn should_minimize_on_blur(&self) -> bool {
-        let activated = *self
-            .popup_activated_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        should_handle_popup_blur(
-            self.popup_visible.load(Ordering::SeqCst),
-            self.popup_capturing.load(Ordering::SeqCst),
-            self.popup_minimized.load(Ordering::SeqCst),
-            activated.map(|at| at.elapsed()),
-        )
-    }
-
     pub fn has_active_capture(&self) -> bool {
         self.active_capture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
     }
-}
 
-pub(crate) fn should_handle_popup_blur(
-    visible: bool,
-    capturing: bool,
-    minimized: bool,
-    elapsed_since_activation: Option<Duration>,
-) -> bool {
-    if !visible || capturing || minimized {
-        return false;
-    }
-    match elapsed_since_activation {
-        Some(elapsed) => elapsed >= BLUR_DISMISS_GRACE,
-        None => true,
+    pub fn blur_action_now(&self) -> BlurAction {
+        let has_capture = self.has_active_capture();
+        self.popup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .blur_action(has_capture, Instant::now())
     }
 }
 
@@ -185,21 +164,37 @@ fn on_hotkey_pressed(app: &AppHandle) {
         return;
     }
 
+    let (is_minimized_state, is_visible_state, is_capturing_state) = {
+        let popup = state
+            .popup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            popup.is_minimized(),
+            popup.is_visible(),
+            popup.is_capturing(),
+        )
+    };
+
     // If the popup is minimized with progress, pressing the hotkey restores it cleanly.
-    if state.popup_minimized.load(Ordering::SeqCst) || windows_mgr::is_popup_minimized(app) {
+    if is_minimized_state || windows_mgr::is_popup_minimized(app) {
         windows_mgr::restore_popup(app);
         return;
     }
 
     // If the popup is already visible: minimize (preserving progress) when there is an active
     // session, or close cleanly if it was just showing an error/notice with no active capture.
-    if state.popup_visible.load(Ordering::SeqCst) || windows_mgr::is_popup_hwnd_visible(app) {
-        if state.has_active_capture() && !state.popup_capturing.load(Ordering::SeqCst) {
+    if is_visible_state || windows_mgr::is_popup_hwnd_visible(app) {
+        if state.has_active_capture() && !is_capturing_state {
             windows_mgr::minimize_popup(app, true);
             return;
         }
         cancel_inflight(&state, WINDOW_POPUP);
         windows_mgr::hide_popup(app);
+        *state
+            .pending_too_long_draft
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let active = state
             .active_capture
             .lock()
@@ -235,6 +230,10 @@ fn on_hotkey_pressed(app: &AppHandle) {
     // Clear any stale capture before starting a new session.
     *state
         .active_capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state
+        .pending_too_long_draft
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
@@ -274,9 +273,12 @@ fn on_hotkey_pressed(app: &AppHandle) {
         .await;
 
         let state = app_handle.state::<AppState>();
-        if !state.popup_visible.load(Ordering::SeqCst)
-            || state.session_counter.load(Ordering::SeqCst) != session_id
-        {
+        let still_visible = state
+            .popup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_visible();
+        if !still_visible || state.session_counter.load(Ordering::SeqCst) != session_id {
             return;
         }
 
@@ -329,10 +331,11 @@ fn on_hotkey_pressed(app: &AppHandle) {
                 );
             }
             Ok(Err(err)) => {
+                let code = err.code().to_string();
                 log::info!(
                     "capture ended with error: session={} code={} app={} elapsed_ms={}",
                     session_id,
-                    err.code(),
+                    code,
                     source_app,
                     started.elapsed().as_millis()
                 );
@@ -340,6 +343,23 @@ fn on_hotkey_pressed(app: &AppHandle) {
                     .active_capture
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+                if let CaptureError::SelectionTooLong {
+                    text: Some(raw_text),
+                    ..
+                } = err
+                {
+                    let (normalized, _) = normalize_line_endings(&raw_text);
+                    *state
+                        .pending_too_long_draft
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(PendingEditorDraft {
+                            text: normalized,
+                            source_app: Some(source_app.clone()),
+                        });
+                }
+
                 windows_mgr::activate_popup_after_capture(&app_handle);
 
                 let _ = app_handle.emit_to(
@@ -348,7 +368,7 @@ fn on_hotkey_pressed(app: &AppHandle) {
                     PopupSessionEvent::Error {
                         session_id,
                         source_app,
-                        error_code: err.code().to_string(),
+                        error_code: code,
                     },
                 );
             }
@@ -394,42 +414,51 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
-            commands::get_app_status,
-            commands::get_settings,
-            commands::get_curated_models,
-            commands::save_api_key,
-            commands::delete_api_key,
-            commands::test_api_key,
-            commands::save_model,
-            commands::save_custom_model,
-            commands::save_privacy,
-            commands::save_dialect,
-            commands::save_hotkey,
-            commands::save_history_enabled,
-            commands::save_auto_run_action,
-            commands::set_autostart_enabled,
-            commands::complete_welcome,
-            commands::get_history,
-            commands::clear_history,
-            commands::record_history_entry,
-            commands::get_usage_summary,
-            commands::reset_usage,
-            commands::check_for_update,
-            commands::install_update,
-            commands::open_external_url,
-            commands::open_log_folder,
-            commands::lint_text,
-            commands::rewrite_text,
-            commands::cancel_rewrite,
-            commands::resize_popup,
-            commands::minimize_popup,
-            commands::start_popup_drag,
-            commands::accept_popup_result,
-            commands::dismiss_popup,
-            commands::copy_to_clipboard,
-            commands::open_in_editor,
-            commands::open_settings,
-            commands::take_editor_draft,
+            commands::settings::get_app_status,
+            commands::settings::get_settings,
+            commands::settings::get_curated_models,
+            commands::settings::save_api_key,
+            commands::settings::delete_api_key,
+            commands::settings::test_api_key,
+            commands::settings::list_local_models,
+            commands::settings::save_provider,
+            commands::settings::save_model,
+            commands::settings::save_custom_model,
+            commands::settings::save_privacy,
+            commands::settings::save_dialect,
+            commands::settings::save_theme,
+            commands::settings::add_dictionary_word,
+            commands::settings::remove_dictionary_word,
+            commands::settings::toggle_lint_rule,
+            commands::settings::save_hotkey,
+            commands::settings::save_history_enabled,
+            commands::settings::save_auto_run_action,
+            commands::settings::set_autostart_enabled,
+            commands::settings::complete_welcome,
+            commands::data::get_history,
+            commands::data::clear_history,
+            commands::data::record_history_entry,
+            commands::data::get_usage_summary,
+            commands::data::reset_usage,
+            commands::data::get_diagnostics_summary,
+            commands::data::check_for_update,
+            commands::data::install_update,
+            commands::data::open_external_url,
+            commands::data::open_log_folder,
+            commands::ai::lint_text,
+            commands::ai::rewrite_text,
+            commands::ai::cancel_rewrite,
+            commands::popup::resize_popup,
+            commands::popup::set_popup_has_progress,
+            commands::popup::minimize_popup,
+            commands::popup::start_popup_drag,
+            commands::popup::accept_popup_result,
+            commands::popup::dismiss_popup,
+            commands::popup::copy_to_clipboard,
+            commands::popup::open_in_editor,
+            commands::popup::open_settings,
+            commands::popup::take_editor_draft,
+            commands::popup::take_pending_main_tab,
         ])
         .setup(|app| {
             if let Err(err) = secrets::init_store() {
@@ -453,7 +482,11 @@ pub fn run() {
             let first_launch = !loaded.settings.welcome_completed;
 
             let worker = PlatformWorker::spawn();
-            let grammar = GrammarEngine::new(&loaded.settings.dialect);
+            let grammar = GrammarEngine::new(
+                &loaded.settings.dialect,
+                loaded.settings.personal_dictionary.clone(),
+                loaded.settings.disabled_lint_rules.clone(),
+            );
             let mut conflict: Option<String> = None;
 
             if let Err(err) = app.global_shortcut().register(hotkey.as_str()) {
@@ -473,14 +506,12 @@ pub fn run() {
             app.manage(AppState {
                 quitting: AtomicBool::new(false),
                 hotkey_paused: AtomicBool::new(false),
-                popup_visible: AtomicBool::new(false),
-                popup_capturing: AtomicBool::new(false),
-                popup_minimized: AtomicBool::new(false),
-                popup_pending_expand: Mutex::new(None),
-                popup_activated_at: Mutex::new(None),
+                popup: Mutex::new(PopupLifecycle::default()),
                 session_counter: AtomicU64::new(0),
                 active_capture: Mutex::new(None),
                 pending_editor_draft: Mutex::new(None),
+                pending_too_long_draft: Mutex::new(None),
+                pending_main_tab: Mutex::new(None),
                 inflight_rewrites: Mutex::new(HashMap::new()),
                 latest_lint_req: Mutex::new(HashMap::new()),
                 settings: Mutex::new(loaded.settings),
@@ -498,8 +529,7 @@ pub fn run() {
             tray::setup(app)?;
 
             if open_main_on_start {
-                let _ = windows_mgr::open_or_focus_main(app.handle());
-                let _ = app.emit_to(WINDOW_MAIN, "main:navigate", initial_nav);
+                let _ = windows_mgr::open_main_on_tab(app.handle(), initial_nav);
             }
 
             log::info!("{} started", app_info::APP_NAME);
@@ -533,25 +563,5 @@ mod tests {
         assert!(validate_hotkey_shortcut("A").is_err());
         assert!(validate_hotkey_shortcut("Enter").is_err());
         assert!(validate_hotkey_shortcut("Ctrl+NotARealKeyName").is_err());
-    }
-
-    #[test]
-    fn blur_guard_skips_when_hidden_capturing_minimized_or_in_grace_period() {
-        assert!(!should_handle_popup_blur(false, false, false, None));
-        assert!(!should_handle_popup_blur(true, true, false, None));
-        assert!(!should_handle_popup_blur(true, false, true, None));
-        assert!(!should_handle_popup_blur(
-            true,
-            false,
-            false,
-            Some(Duration::from_millis(100))
-        ));
-        assert!(should_handle_popup_blur(
-            true,
-            false,
-            false,
-            Some(BLUR_DISMISS_GRACE)
-        ));
-        assert!(should_handle_popup_blur(true, false, false, None));
     }
 }

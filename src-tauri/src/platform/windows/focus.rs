@@ -255,7 +255,20 @@ fn is_current_process_elevated() -> bool {
 /// Process names where UIA text selection is unreliable or triggers heavy accessibility modes.
 pub fn should_skip_uia(process_name: &str) -> bool {
     let lower = process_name.to_ascii_lowercase();
-    matches!(lower.as_str(), "code.exe" | "javaw.exe")
+    matches!(
+        lower.as_str(),
+        "code.exe"
+            | "code - insiders.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+            | "javaw.exe"
+            | "idea64.exe"
+            | "pycharm64.exe"
+            | "webstorm64.exe"
+            | "goland64.exe"
+            | "rider64.exe"
+            | "clion64.exe"
+    )
 }
 
 /// Terminal emulators where copy is `Ctrl+Shift+C` rather than `Ctrl+C`, and where pasting
@@ -272,7 +285,13 @@ pub fn is_terminal_process(process_name: &str) -> bool {
             | "conhost.exe"
             | "alacritty.exe"
             | "wezterm-gui.exe"
+            | "wezterm.exe"
             | "mintty.exe"
+            | "warp.exe"
+            | "tabby.exe"
+            | "conemu64.exe"
+            | "conemu.exe"
+            | "putty.exe"
     )
 }
 
@@ -284,11 +303,15 @@ mod tests {
     fn uia_skip_list_and_terminal_detection_are_case_insensitive() {
         assert!(should_skip_uia("Code.exe"));
         assert!(should_skip_uia("code.exe"));
+        assert!(should_skip_uia("Cursor.exe"));
+        assert!(should_skip_uia("idea64.exe"));
         assert!(should_skip_uia("JAVAW.EXE"));
         assert!(!should_skip_uia("notepad.exe"));
 
         assert!(is_terminal_process("WindowsTerminal.exe"));
         assert!(is_terminal_process("pwsh.exe"));
+        assert!(is_terminal_process("Warp.exe"));
+        assert!(is_terminal_process("Tabby.exe"));
         assert!(!is_terminal_process("chrome.exe"));
     }
 

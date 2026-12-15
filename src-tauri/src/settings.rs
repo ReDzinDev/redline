@@ -1,14 +1,22 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ai::provider::{AiError, ReasoningMode};
-use crate::app_info::{CUSTOM_INSTRUCTION_MAX_CHARS, DEFAULT_HOTKEY, DEFAULT_MODEL};
+use crate::ai::provider::{AiError, ProviderKind, ReasoningMode};
+use crate::app_info::{
+    CUSTOM_INSTRUCTION_MAX_CHARS, DEFAULT_HOTKEY, DEFAULT_LMSTUDIO_BASE_URL, DEFAULT_MODEL,
+    DEFAULT_OLLAMA_BASE_URL,
+};
+use crate::storage::write_atomic_json;
 
 pub const SETTINGS_VERSION: u32 = 1;
 pub const MAX_RECENT_CUSTOM_INSTRUCTIONS: usize = 5;
+pub const MAX_DICTIONARY_WORDS: usize = 2_000;
+pub const MAX_DICTIONARY_WORD_CHARS: usize = 64;
+pub const MAX_DISABLED_LINT_RULES: usize = 500;
+pub const MAX_LINT_RULE_CHARS: usize = 128;
 const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,14 +24,21 @@ const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 pub struct Settings {
     pub version: u32,
     pub hotkey: String,
+    pub provider: String,
     pub model: String,
     pub custom_model_id: Option<String>,
     pub custom_model_reasoning: Option<ReasoningMode>,
+    pub provider_models: BTreeMap<String, String>,
+    pub ollama_base_url: String,
+    pub lmstudio_base_url: String,
     pub deny_data_collection: bool,
     pub require_zdr: bool,
     pub history_enabled: bool,
     pub auto_run_action: Option<String>,
     pub dialect: String,
+    pub theme: String,
+    pub personal_dictionary: Vec<String>,
+    pub disabled_lint_rules: Vec<String>,
     pub recent_custom_instructions: Vec<String>,
     pub welcome_completed: bool,
     pub key_health: KeyHealth,
@@ -87,14 +102,21 @@ impl Default for Settings {
         Self {
             version: SETTINGS_VERSION,
             hotkey: DEFAULT_HOTKEY.to_string(),
+            provider: ProviderKind::OpenRouter.as_str().to_string(),
             model: DEFAULT_MODEL.to_string(),
             custom_model_id: None,
             custom_model_reasoning: None,
+            provider_models: BTreeMap::new(),
+            ollama_base_url: DEFAULT_OLLAMA_BASE_URL.to_string(),
+            lmstudio_base_url: DEFAULT_LMSTUDIO_BASE_URL.to_string(),
             deny_data_collection: true,
             require_zdr: false,
             history_enabled: true,
             auto_run_action: None,
             dialect: "american".to_string(),
+            theme: "system".to_string(),
+            personal_dictionary: Vec::new(),
+            disabled_lint_rules: Vec::new(),
             recent_custom_instructions: Vec::new(),
             welcome_completed: false,
             key_health: KeyHealth::default(),
@@ -102,13 +124,78 @@ impl Default for Settings {
     }
 }
 
+pub fn normalize_theme(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
+pub fn sanitize_dictionary_word(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Word cannot be empty");
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_DICTIONARY_WORD_CHARS {
+        return Err("Word is too long");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Dictionary entries must be a single word");
+    }
+    if !trimmed.chars().any(char::is_alphabetic) {
+        return Err("Dictionary word must include letters");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn sanitize_lint_rule_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_LINT_RULE_CHARS {
+        return Err("Invalid lint rule name");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Invalid lint rule name");
+    }
+    Ok(trimmed.to_string())
+}
+
 impl Settings {
-    /// Returns the active model ID (custom ID if set and non-empty, otherwise the selected model).
+    pub fn active_provider(&self) -> ProviderKind {
+        ProviderKind::parse(&self.provider)
+    }
+
+    /// Returns the active model ID for the currently selected provider.
     pub fn active_model_id(&self) -> &str {
-        self.custom_model_id
-            .as_deref()
+        self.model_for_provider(self.active_provider())
+    }
+
+    /// Returns the configured model ID for a specific provider (falling back to its default).
+    pub fn model_for_provider(&self, provider: ProviderKind) -> &str {
+        if provider == ProviderKind::OpenRouter {
+            return self
+                .custom_model_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&self.model);
+        }
+        self.provider_models
+            .get(provider.as_str())
+            .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.model)
+            .unwrap_or_else(|| provider.default_model())
+    }
+
+    pub fn local_base_url(&self, provider: ProviderKind) -> &str {
+        match provider {
+            ProviderKind::Ollama => &self.ollama_base_url,
+            ProviderKind::LmStudio => &self.lmstudio_base_url,
+            _ => "",
+        }
     }
 
     /// Remembers the last 5 distinct custom instructions (newest first), capped in length.
@@ -126,6 +213,56 @@ impl Settings {
         self.recent_custom_instructions.insert(0, trimmed);
         self.recent_custom_instructions
             .truncate(MAX_RECENT_CUSTOM_INSTRUCTIONS);
+    }
+
+    /// Adds a word to the personal dictionary (case-insensitive deduplication).
+    /// Returns `Ok(true)` if newly added, `Ok(false)` if already present.
+    pub fn add_dictionary_word(&mut self, raw: &str) -> Result<bool, &'static str> {
+        let word = sanitize_dictionary_word(raw)?;
+        if self
+            .personal_dictionary
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&word))
+        {
+            return Ok(false);
+        }
+        if self.personal_dictionary.len() >= MAX_DICTIONARY_WORDS {
+            return Err("Personal dictionary limit reached");
+        }
+        self.personal_dictionary.push(word);
+        self.personal_dictionary
+            .sort_by_key(|a| a.to_ascii_lowercase());
+        Ok(true)
+    }
+
+    /// Removes a word from the personal dictionary (case-insensitive match).
+    pub fn remove_dictionary_word(&mut self, word: &str) -> bool {
+        let trimmed = word.trim();
+        let before = self.personal_dictionary.len();
+        self.personal_dictionary
+            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+        self.personal_dictionary.len() != before
+    }
+
+    /// Enables (`disabled = false`) or disables (`disabled = true`) a Harper lint rule persistently.
+    pub fn set_lint_rule_disabled(
+        &mut self,
+        raw: &str,
+        disabled: bool,
+    ) -> Result<(), &'static str> {
+        let rule = sanitize_lint_rule_name(raw)?;
+        if disabled {
+            if !self.disabled_lint_rules.iter().any(|r| r == &rule) {
+                if self.disabled_lint_rules.len() >= MAX_DISABLED_LINT_RULES {
+                    return Err("Disabled lint rules limit reached");
+                }
+                self.disabled_lint_rules.push(rule);
+                self.disabled_lint_rules.sort();
+            }
+        } else {
+            self.disabled_lint_rules.retain(|r| r != &rule);
+        }
+        Ok(())
     }
 }
 
@@ -176,12 +313,50 @@ pub fn load_from_path(path: &Path) -> LoadedSettings {
                 if parsed.model.trim().is_empty() {
                     parsed.model = DEFAULT_MODEL.to_string();
                 }
+                parsed.provider = ProviderKind::parse(&parsed.provider).as_str().to_string();
+                parsed.theme = normalize_theme(&parsed.theme).to_string();
+                if parsed.ollama_base_url.trim().is_empty() {
+                    parsed.ollama_base_url = DEFAULT_OLLAMA_BASE_URL.to_string();
+                }
+                if parsed.lmstudio_base_url.trim().is_empty() {
+                    parsed.lmstudio_base_url = DEFAULT_LMSTUDIO_BASE_URL.to_string();
+                }
                 parsed
                     .recent_custom_instructions
                     .truncate(MAX_RECENT_CUSTOM_INSTRUCTIONS);
                 for item in &mut parsed.recent_custom_instructions {
                     *item = item.chars().take(CUSTOM_INSTRUCTION_MAX_CHARS).collect();
                 }
+                let mut clean_dict = Vec::new();
+                for word in parsed.personal_dictionary {
+                    if let Ok(valid) = sanitize_dictionary_word(&word)
+                        && !clean_dict
+                            .iter()
+                            .any(|w: &String| w.eq_ignore_ascii_case(&valid))
+                    {
+                        clean_dict.push(valid);
+                        if clean_dict.len() >= MAX_DICTIONARY_WORDS {
+                            break;
+                        }
+                    }
+                }
+                clean_dict.sort_by_key(|a| a.to_ascii_lowercase());
+                parsed.personal_dictionary = clean_dict;
+
+                let mut clean_rules = Vec::new();
+                for rule in parsed.disabled_lint_rules {
+                    if let Ok(valid) = sanitize_lint_rule_name(&rule)
+                        && !clean_rules.contains(&valid)
+                    {
+                        clean_rules.push(valid);
+                        if clean_rules.len() >= MAX_DISABLED_LINT_RULES {
+                            break;
+                        }
+                    }
+                }
+                clean_rules.sort();
+                parsed.disabled_lint_rules = clean_rules;
+
                 LoadedSettings {
                     settings: parsed,
                     recovered_from_corrupt: false,
@@ -216,19 +391,9 @@ pub fn load_from_path(path: &Path) -> LoadedSettings {
 }
 
 pub fn save_to_path(path: &Path, settings: &Settings) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let serialized = serde_json::to_string_pretty(settings)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp_path = path.with_extension("json.tmp");
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(serialized.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    write_atomic_json(path, &serialized)
 }
 
 fn backup_corrupt_file(path: &Path) {
@@ -267,9 +432,14 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let path = settings_path(&dir);
         let original = Settings {
+            provider: "openai".to_string(),
             model: "openai/gpt-6-luna".to_string(),
+            provider_models: BTreeMap::from([("openai".to_string(), "gpt-4.1-mini".to_string())]),
             deny_data_collection: false,
             dialect: "british".to_string(),
+            theme: "dark".to_string(),
+            personal_dictionary: vec!["Redline".to_string(), "Tauri".to_string()],
+            disabled_lint_rules: vec!["OxfordComma".to_string()],
             key_health: KeyHealth {
                 worked: true,
                 unauthorized_count: 1,
@@ -292,9 +462,13 @@ mod tests {
         let loaded = load_from_path(&path);
         assert!(!loaded.recovered_from_corrupt);
         assert_eq!(loaded.settings.version, SETTINGS_VERSION);
+        assert_eq!(loaded.settings.provider, "openrouter");
         assert_eq!(loaded.settings.model, "qwen/qwen3.7-flash");
         assert_eq!(loaded.settings.hotkey, DEFAULT_HOTKEY);
+        assert_eq!(loaded.settings.theme, "system");
         assert!(loaded.settings.deny_data_collection);
+        assert!(loaded.settings.personal_dictionary.is_empty());
+        assert!(loaded.settings.disabled_lint_rules.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -348,5 +522,29 @@ mod tests {
             s.recent_custom_instructions,
             vec!["prompt 4", "Prompt 7", "Prompt 6", "Prompt 5", "Prompt 3"]
         );
+    }
+
+    #[test]
+    fn personal_dictionary_and_rule_toggles_validate_and_deduplicate() {
+        let mut s = Settings::default();
+        assert_eq!(s.add_dictionary_word("Tauri"), Ok(true));
+        assert_eq!(s.add_dictionary_word("tauri"), Ok(false));
+        assert_eq!(s.add_dictionary_word("OpenRouter"), Ok(true));
+        assert!(s.add_dictionary_word("two words").is_err());
+        assert!(s.add_dictionary_word("12345").is_err());
+        assert_eq!(s.personal_dictionary, vec!["OpenRouter", "Tauri"]);
+
+        assert!(s.remove_dictionary_word("TAURI"));
+        assert_eq!(s.personal_dictionary, vec!["OpenRouter"]);
+
+        s.set_lint_rule_disabled("OxfordComma", true)
+            .expect("disable");
+        s.set_lint_rule_disabled("OxfordComma", true)
+            .expect("idempotent");
+        assert_eq!(s.disabled_lint_rules, vec!["OxfordComma"]);
+        assert!(s.set_lint_rule_disabled("bad rule!", true).is_err());
+        s.set_lint_rule_disabled("OxfordComma", false)
+            .expect("enable");
+        assert!(s.disabled_lint_rules.is_empty());
     }
 }

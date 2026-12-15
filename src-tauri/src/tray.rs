@@ -38,16 +38,14 @@ pub fn setup(app: &App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             TRAY_OPEN_ID => {
-                if let Err(err) = windows_mgr::open_or_focus_main(app) {
+                if let Err(err) = windows_mgr::open_main_on_tab(app, "write") {
                     log::error!("failed to open main window from tray: {err}");
                 }
-                let _ = app.emit_to(WINDOW_MAIN, "main:navigate", "write");
             }
             TRAY_SETTINGS_ID => {
-                if let Err(err) = windows_mgr::open_or_focus_main(app) {
+                if let Err(err) = windows_mgr::open_main_on_tab(app, "settings") {
                     log::error!("failed to open main window on settings: {err}");
                 }
-                let _ = app.emit_to(WINDOW_MAIN, "main:navigate", "settings");
             }
             TRAY_PAUSE_ID => {
                 let state = app.state::<AppState>();
@@ -65,6 +63,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                     let _ = app.global_shortcut().unregister(hotkey.as_str());
                     state.hotkey_paused.store(true, Ordering::SeqCst);
                     let _ = pause_for_handler.set_checked(true);
+                    let _ = app.emit_to(WINDOW_MAIN, "tray:status-changed", ());
                     log::info!("paused global hotkey '{safe_hotkey}'");
                 } else {
                     match app.global_shortcut().register(hotkey.as_str()) {
@@ -75,6 +74,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                                 .hotkey_conflict
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            let _ = app.emit_to(WINDOW_MAIN, "tray:status-changed", ());
                             log::info!("resumed global hotkey '{safe_hotkey}'");
                         }
                         Err(err) => {
@@ -85,8 +85,8 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                 Some(hotkey.clone());
-                            let _ = windows_mgr::open_or_focus_main(app);
-                            let _ = app.emit_to(WINDOW_MAIN, "main:navigate", "settings");
+                            let _ = app.emit_to(WINDOW_MAIN, "tray:status-changed", ());
+                            let _ = windows_mgr::open_main_on_tab(app, "settings");
                         }
                     }
                 }
@@ -110,10 +110,9 @@ pub fn setup(app: &App) -> tauri::Result<()> {
             } = event
             {
                 let app = tray.app_handle();
-                if let Err(err) = windows_mgr::open_or_focus_main(app) {
+                if let Err(err) = windows_mgr::open_main_on_tab(app, "write") {
                     log::error!("failed to open main window from tray click: {err}");
                 }
-                let _ = app.emit_to(WINDOW_MAIN, "main:navigate", "write");
             }
         });
 

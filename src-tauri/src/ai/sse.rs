@@ -11,9 +11,9 @@ const MAX_MODEL_ID_CHARS: usize = 128;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SseFeedStatus {
     /// True if at least one meaningful `data:` event (content, finish_reason, usage, or `[DONE]`)
-    /// was processed in this chunk (excludes `:` keep-alives and empty `data: {}` frames).
+    /// was processed in this chunk (excludes `:` keep-alives, `ping`, and empty `data: {}` frames).
     pub saw_data: bool,
-    /// True once `data: [DONE]` has been observed.
+    /// True once end-of-stream (`data: [DONE]` or Anthropic `message_stop`) has been observed.
     pub done: bool,
 }
 
@@ -63,8 +63,8 @@ struct StreamError {
     message: Option<String>,
 }
 
-/// Incremental SSE parser that buffers raw bytes so multi-byte UTF-8 characters split across
-/// network chunks decode losslessly while enforcing strict per-line and total completion limits.
+/// Incremental OpenAI-compatible SSE parser that buffers raw bytes so multi-byte UTF-8 characters
+/// split across network chunks decode losslessly while enforcing strict per-line and total limits.
 pub struct SseParser {
     buf: Vec<u8>,
     text: String,
@@ -248,6 +248,214 @@ impl SseParser {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct AnthropicEvent {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    message: Option<AnthropicMessageMeta>,
+    #[serde(default)]
+    delta: Option<AnthropicDelta>,
+    #[serde(default)]
+    error: Option<StreamError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessageMeta {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicDelta {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+/// Incremental SSE parser for Anthropic's native `/v1/messages` streaming format.
+pub struct AnthropicSseParser {
+    buf: Vec<u8>,
+    text: String,
+    model_used: String,
+    stop_reason: Option<String>,
+    saw_stop: bool,
+}
+
+impl AnthropicSseParser {
+    pub fn new(requested_model: impl Into<String>) -> Self {
+        let model = sanitize_log_value(&requested_model.into(), MAX_MODEL_ID_CHARS);
+        Self {
+            buf: Vec::new(),
+            text: String::new(),
+            model_used: model,
+            stop_reason: None,
+            saw_stop: false,
+        }
+    }
+
+    pub fn feed(
+        &mut self,
+        chunk: &[u8],
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<SseFeedStatus, AiError> {
+        let mut status = SseFeedStatus::default();
+        let mut slice = chunk;
+
+        while !slice.is_empty() {
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                let seg = &slice[..pos];
+                if self.buf.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
+                    return Err(AiError::MidStream {
+                        message: Some("Provider SSE line exceeded size limit".to_string()),
+                    });
+                }
+                self.buf.extend_from_slice(seg);
+                slice = &slice[pos + 1..];
+
+                if self.buf.last() == Some(&b'\r') {
+                    self.buf.pop();
+                }
+                let line_bytes = std::mem::take(&mut self.buf);
+                let line = String::from_utf8_lossy(&line_bytes);
+                self.process_line(&line, &mut status, on_delta)?;
+                if status.done {
+                    break;
+                }
+            } else {
+                if self.buf.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
+                    return Err(AiError::MidStream {
+                        message: Some("Provider SSE line exceeded size limit".to_string()),
+                    });
+                }
+                self.buf.extend_from_slice(slice);
+                break;
+            }
+        }
+
+        Ok(status)
+    }
+
+    pub fn finish(mut self, on_delta: &mut impl FnMut(&str)) -> Result<Completion, AiError> {
+        if !self.buf.is_empty() && !self.saw_stop {
+            let mut tail = std::mem::take(&mut self.buf);
+            if tail.last() == Some(&b'\r') {
+                tail.pop();
+            }
+            let line = String::from_utf8_lossy(&tail);
+            let mut status = SseFeedStatus::default();
+            self.process_line(&line, &mut status, on_delta)?;
+        }
+
+        let finish_reason = self.stop_reason.unwrap_or_default();
+        let complete =
+            self.saw_stop && matches!(finish_reason.as_str(), "end_turn" | "stop_sequence");
+
+        Ok(Completion {
+            text: self.text,
+            model_used: self.model_used,
+            cost_usd: None,
+            finish_reason,
+            complete,
+            reasoning_tokens: None,
+        })
+    }
+
+    fn process_line(
+        &mut self,
+        line: &str,
+        status: &mut SseFeedStatus,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<(), AiError> {
+        if line.is_empty() || line.starts_with(':') {
+            return Ok(());
+        }
+
+        let Some(rest) = line.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
+        if payload.is_empty() {
+            return Ok(());
+        }
+
+        let parsed: AnthropicEvent = serde_json::from_str(payload).map_err(|err| {
+            log::warn!(
+                "malformed Anthropic SSE JSON chunk: kind={:?} line={} col={}",
+                err.classify(),
+                err.line(),
+                err.column()
+            );
+            AiError::MidStream {
+                message: Some("Malformed response from provider".to_string()),
+            }
+        })?;
+
+        match parsed.kind.as_str() {
+            "ping" => Ok(()),
+            "error" => {
+                status.saw_data = true;
+                Err(AiError::MidStream {
+                    message: parsed
+                        .error
+                        .and_then(|e| e.message)
+                        .as_deref()
+                        .map(sanitize_provider_message),
+                })
+            }
+            "message_start" => {
+                if let Some(model) = parsed.message.and_then(|m| m.model) {
+                    let clean = sanitize_log_value(&model, MAX_MODEL_ID_CHARS);
+                    if !clean.is_empty() {
+                        self.model_used = clean;
+                    }
+                }
+                status.saw_data = true;
+                Ok(())
+            }
+            "content_block_delta" => {
+                if let Some(delta) = parsed.delta
+                    && delta.kind.as_deref() == Some("text_delta")
+                    && let Some(content) = delta.text
+                    && !content.is_empty()
+                {
+                    let sanitized = sanitize_output_text(&content);
+                    if !sanitized.is_empty() {
+                        if self.text.len().saturating_add(sanitized.len()) > MAX_COMPLETION_BYTES {
+                            return Err(AiError::MidStream {
+                                message: Some("Provider response exceeded size limit".to_string()),
+                            });
+                        }
+                        status.saw_data = true;
+                        self.text.push_str(&sanitized);
+                        on_delta(&sanitized);
+                    }
+                }
+                Ok(())
+            }
+            "message_delta" => {
+                if let Some(reason) = parsed.delta.and_then(|d| d.stop_reason)
+                    && !reason.is_empty()
+                {
+                    self.stop_reason = Some(sanitize_log_value(&reason, 64));
+                    status.saw_data = true;
+                }
+                Ok(())
+            }
+            "message_stop" => {
+                self.saw_stop = true;
+                status.saw_data = true;
+                status.done = true;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +494,63 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_parser_handles_split_utf8_pings_and_end_turn() {
+        let mut parser = AnthropicSseParser::new("claude-haiku-4-5");
+        let full = concat!(
+            "event: message_start\r\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5-20251001\"}}\r\n\r\n",
+            "event: ping\r\n",
+            "data: {\"type\":\"ping\"}\r\n\r\n",
+            "event: content_block_delta\r\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Olá 🚀\"}}\r\n\r\n",
+            "event: content_block_delta\r\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"!\"}}\r\n\r\n",
+            "event: message_delta\r\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\r\n\r\n",
+            "event: message_stop\r\n",
+            "data: {\"type\":\"message_stop\"}\r\n\r\n",
+        );
+        let mut streamed = String::new();
+        for slice in full.as_bytes().chunks(5) {
+            parser
+                .feed(slice, &mut |d| streamed.push_str(d))
+                .expect("feed ok");
+        }
+        let completion = parser
+            .finish(&mut |d| streamed.push_str(d))
+            .expect("finish ok");
+        assert!(completion.complete);
+        assert_eq!(completion.model_used, "claude-haiku-4-5-20251001");
+        assert_eq!(completion.finish_reason, "end_turn");
+        assert_eq!(completion.text, "Olá 🚀!");
+        assert_eq!(streamed, "Olá 🚀!");
+    }
+
+    #[test]
+    fn anthropic_parser_detects_max_tokens_cutoff_and_mid_stream_error() {
+        let mut parser = AnthropicSseParser::new("claude-haiku-4-5");
+        let cut = concat!(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Half\"}}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n",
+            "data: {\"type\":\"message_stop\"}\n"
+        );
+        parser.feed(cut.as_bytes(), &mut |_| {}).expect("feed");
+        let completion = parser.finish(&mut |_| {}).expect("finish");
+        assert!(!completion.complete);
+        assert_eq!(completion.finish_reason, "max_tokens");
+
+        let mut err_parser = AnthropicSseParser::new("claude-haiku-4-5");
+        let err = err_parser
+            .feed(
+                b"data: {\"type\":\"error\",\"error\":{\"message\":\"Overloaded\"}}\n",
+                &mut |_| {},
+            )
+            .expect_err("expected error");
+        assert_eq!(err.code(), "ai_mid_stream");
+        assert_eq!(err.provider_message(), Some("Overloaded"));
+    }
+
+    #[test]
     fn keep_alive_and_empty_data_frames_do_not_mark_saw_data() {
         let mut parser = SseParser::new("test");
         let status = parser
@@ -296,6 +561,13 @@ mod tests {
             .expect("feed ok");
         assert!(!status.saw_data);
         assert!(!status.done);
+
+        let mut ant = AnthropicSseParser::new("claude");
+        let ant_status = ant
+            .feed(b"event: ping\ndata: {\"type\":\"ping\"}\n\n", &mut |_| {})
+            .expect("feed ok");
+        assert!(!ant_status.saw_data);
+        assert!(!ant_status.done);
     }
 
     #[test]

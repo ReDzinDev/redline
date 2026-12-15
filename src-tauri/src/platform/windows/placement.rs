@@ -10,7 +10,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
     HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, SC_MINIMIZE, SW_HIDE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW,
     SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
     WM_SYSCOMMAND,
 };
@@ -201,7 +201,18 @@ pub fn show_window_no_activate(hwnd_raw: isize, rect: PopupRect) {
     }
     let hwnd = HWND(hwnd_raw as *mut c_void);
     // SAFETY: Moves/sizes/shows our own popup HWND without stealing foreground focus.
+    // Move to target monitor first (without resizing) so Windows settles any cross-monitor DPI
+    // switch before applying the final monitor-scaled dimensions and showing the window.
     unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            rect.x,
+            rect.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),

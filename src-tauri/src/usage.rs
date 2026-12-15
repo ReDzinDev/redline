@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{UsagePeriodDto, UsageSummaryDto};
+use crate::storage::write_atomic_json;
 
 pub const USAGE_VERSION: u32 = 1;
 pub const MAX_USAGE_DAYS: i64 = 90;
@@ -284,9 +284,6 @@ impl UsageStore {
     }
 
     fn save(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let days = self
             .days
             .iter()
@@ -302,14 +299,7 @@ impl UsageStore {
         };
         let serialized = serde_json::to_string_pretty(&file)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        {
-            let mut out = File::create(&tmp_path)?;
-            out.write_all(serialized.as_bytes())?;
-            out.sync_all()?;
-        }
-        fs::rename(&tmp_path, &self.path)?;
-        Ok(())
+        write_atomic_json(&self.path, &serialized)
     }
 }
 

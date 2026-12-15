@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use thiserror::Error;
 
-use crate::app_info::{KEYRING_OPENROUTER_USER, KEYRING_SERVICE};
+use crate::ai::provider::ProviderKind;
+use crate::app_info::KEYRING_SERVICE;
 
 #[derive(Debug, Error)]
 pub enum SecretError {
@@ -12,9 +14,9 @@ pub enum SecretError {
     Store(String),
 }
 
-/// Serializes access to the Windows Credential Manager entry.
-/// `windows-native-keyring-store` documents that concurrent operations on the same entry across
-/// threads may not sequence reliably, so all reads/writes pass through this lock.
+/// Serializes access to the Windows Credential Manager entries.
+/// `windows-native-keyring-store` documents that concurrent operations across threads may not
+/// sequence reliably, so all reads/writes pass through this lock.
 fn secret_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -37,36 +39,38 @@ pub fn init_store() -> Result<(), SecretError> {
     }
 }
 
-fn open_entry() -> Result<keyring_core::Entry, SecretError> {
+fn open_entry(user: &str) -> Result<keyring_core::Entry, SecretError> {
     #[cfg(windows)]
     {
         // Use LocalMachine persistence (`CRED_PERSIST_LOCAL_MACHINE`) instead of Enterprise
-        // roaming so the API key stays bound to this Windows machine.
+        // roaming so API keys stay bound to this Windows machine.
         let modifiers = HashMap::from([("persistence", "local")]);
-        keyring_core::Entry::new_with_modifiers(
-            KEYRING_SERVICE,
-            KEYRING_OPENROUTER_USER,
-            &modifiers,
-        )
-        .map_err(|err| SecretError::Store(err.to_string()))
+        keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, user, &modifiers)
+            .map_err(|err| SecretError::Store(err.to_string()))
     }
 
     #[cfg(not(windows))]
     {
-        keyring_core::Entry::new(KEYRING_SERVICE, KEYRING_OPENROUTER_USER)
+        keyring_core::Entry::new(KEYRING_SERVICE, user)
             .map_err(|err| SecretError::Store(err.to_string()))
     }
 }
 
-pub fn has_api_key() -> Result<bool, SecretError> {
-    Ok(get_api_key()?.is_some())
+pub fn has_api_key_for(provider: ProviderKind) -> Result<bool, SecretError> {
+    if provider.is_local() {
+        return Ok(true);
+    }
+    Ok(get_api_key_for(provider)?.is_some())
 }
 
-pub fn get_api_key() -> Result<Option<String>, SecretError> {
+pub fn get_api_key_for(provider: ProviderKind) -> Result<Option<String>, SecretError> {
+    let Some(user) = provider.keyring_user() else {
+        return Ok(None);
+    };
     let _guard = secret_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = open_entry()?;
+    let entry = open_entry(user)?;
     match entry.get_password() {
         Ok(secret) => {
             let trimmed = secret.trim();
@@ -81,27 +85,47 @@ pub fn get_api_key() -> Result<Option<String>, SecretError> {
     }
 }
 
-pub fn set_api_key(key: &str) -> Result<(), SecretError> {
+pub fn set_api_key_for(provider: ProviderKind, key: &str) -> Result<(), SecretError> {
+    let Some(user) = provider.keyring_user() else {
+        return Ok(());
+    };
     let trimmed = key.trim();
     if trimmed.is_empty() {
-        return delete_api_key();
+        return delete_api_key_for(provider);
     }
     let _guard = secret_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = open_entry()?;
+    let entry = open_entry(user)?;
     entry
         .set_password(trimmed)
         .map_err(|err| SecretError::Store(err.to_string()))
 }
 
-pub fn delete_api_key() -> Result<(), SecretError> {
+pub fn delete_api_key_for(provider: ProviderKind) -> Result<(), SecretError> {
+    let Some(user) = provider.keyring_user() else {
+        return Ok(());
+    };
     let _guard = secret_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = open_entry()?;
+    let entry = open_entry(user)?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
         Err(err) => Err(SecretError::Store(err.to_string())),
     }
+}
+
+/// Returns whether each supported provider has a stored API key (local providers are always true).
+pub fn provider_key_status() -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    for provider in ProviderKind::ALL {
+        let ready = has_api_key_for(provider).unwrap_or(false);
+        map.insert(provider.as_str().to_string(), ready);
+    }
+    map
+}
+
+pub fn get_api_key() -> Result<Option<String>, SecretError> {
+    get_api_key_for(ProviderKind::OpenRouter)
 }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ai::prompts::{Action, Tone};
@@ -6,11 +8,14 @@ use crate::app_info::CUSTOM_INSTRUCTION_MAX_CHARS;
 use crate::settings::Settings;
 
 /// Current high-level app status returned to the UI.
-/// Never contains the API key itself — only whether one is stored.
+/// Never contains any API key itself — only readiness flags.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStatusDto {
+    /// True when the active provider has a stored API key (or is a local loopback provider).
     pub has_api_key: bool,
+    pub active_provider: String,
+    pub provider_key_status: BTreeMap<String, bool>,
     pub hotkey: String,
     pub hotkey_conflict: Option<String>,
     pub hotkey_paused: bool,
@@ -26,13 +31,20 @@ pub struct AppStatusDto {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
     pub hotkey: String,
+    pub provider: String,
     pub model: String,
     pub custom_model_id: Option<String>,
+    pub provider_models: BTreeMap<String, String>,
+    pub ollama_base_url: String,
+    pub lmstudio_base_url: String,
     pub deny_data_collection: bool,
     pub require_zdr: bool,
     pub history_enabled: bool,
     pub auto_run_action: Option<String>,
     pub dialect: String,
+    pub theme: String,
+    pub personal_dictionary: Vec<String>,
+    pub disabled_lint_rules: Vec<String>,
     pub recent_custom_instructions: Vec<String>,
     pub welcome_completed: bool,
 }
@@ -41,13 +53,20 @@ impl From<&Settings> for SettingsDto {
     fn from(s: &Settings) -> Self {
         Self {
             hotkey: s.hotkey.clone(),
+            provider: s.provider.clone(),
             model: s.model.clone(),
             custom_model_id: s.custom_model_id.clone(),
+            provider_models: s.provider_models.clone(),
+            ollama_base_url: s.ollama_base_url.clone(),
+            lmstudio_base_url: s.lmstudio_base_url.clone(),
             deny_data_collection: s.deny_data_collection,
             require_zdr: s.require_zdr,
             history_enabled: s.history_enabled,
             auto_run_action: s.auto_run_action.clone(),
             dialect: s.dialect.clone(),
+            theme: s.theme.clone(),
+            personal_dictionary: s.personal_dictionary.clone(),
+            disabled_lint_rules: s.disabled_lint_rules.clone(),
             recent_custom_instructions: s.recent_custom_instructions.clone(),
             welcome_completed: s.welcome_completed,
         }
@@ -114,6 +133,29 @@ pub enum UpdateDownloadEvent {
     },
     #[serde(rename_all = "camelCase")]
     Finished,
+}
+
+/// Sanitized non-text diagnostics payload for bug reports ("Copy diagnostics" in About).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsSummaryDto {
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub active_provider: String,
+    pub active_model: String,
+    pub dialect: String,
+    pub theme: String,
+    pub hotkey: String,
+    pub hotkey_paused: bool,
+    pub hotkey_conflict: Option<String>,
+    pub autostart_enabled: bool,
+    pub has_api_key: bool,
+    pub dictionary_word_count: usize,
+    pub disabled_rule_count: usize,
+    pub history_enabled: bool,
+    pub settings_recovered: bool,
+    pub history_recovered: bool,
 }
 
 /// Structured error returned from Rust commands to the UI.
@@ -290,6 +332,8 @@ pub struct LintDto {
     /// `"spelling" | "grammar" | "style"` for distinct underline styles.
     pub category: String,
     pub kind: String,
+    /// Harper rule identifier (e.g. `"SpellCheck"`, `"OxfordComma"`), when known.
+    pub rule_name: Option<String>,
     pub message: String,
     pub suggestions: Vec<SuggestionDto>,
 }

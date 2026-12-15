@@ -21,12 +21,20 @@ pub const TRAY_QUIT_ID: &str = "tray-quit";
 pub const REPO_URL: &str = "https://github.com/ReDzinDev/redline";
 pub const OPENROUTER_KEYS_URL: &str = "https://openrouter.ai/keys";
 pub const OPENROUTER_CREDITS_URL: &str = "https://openrouter.ai/settings/credits";
+pub const OPENAI_KEYS_URL: &str = "https://platform.openai.com/api-keys";
+pub const ANTHROPIC_KEYS_URL: &str = "https://console.anthropic.com/settings/keys";
+pub const GEMINI_KEYS_URL: &str = "https://aistudio.google.com/apikey";
 
 pub const KEYRING_SERVICE: &str = "dev.redline.app";
 pub const KEYRING_OPENROUTER_USER: &str = "openrouter_api_key";
+pub const KEYRING_OPENAI_USER: &str = "openai_api_key";
+pub const KEYRING_ANTHROPIC_USER: &str = "anthropic_api_key";
+pub const KEYRING_GEMINI_USER: &str = "gemini_api_key";
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+G";
 pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
+pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+pub const DEFAULT_LMSTUDIO_BASE_URL: &str = "http://127.0.0.1:1234/v1";
 
 pub const POPUP_MAX_INPUT_CHARS: usize = 12_000;
 pub const EDITOR_MAX_INPUT_CHARS: usize = 40_000;

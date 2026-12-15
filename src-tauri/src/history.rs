@@ -1,16 +1,19 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::app_info::{EDITOR_MAX_INPUT_CHARS, sanitize_log_value};
+use crate::storage::write_atomic_json;
 
 pub const HISTORY_VERSION: u32 = 1;
 pub const MAX_HISTORY_ENTRIES: usize = 20;
 const MAX_HISTORY_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_META_CHARS: usize = 128;
+
+static NEXT_HISTORY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,7 +160,8 @@ impl HistoryStore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let id = format!("{timestamp_ms}-{}", self.entries.len());
+        let seq = NEXT_HISTORY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{timestamp_ms}-{seq}");
 
         let action = sanitize_log_value(&new_entry.action, MAX_META_CHARS);
         let source_app = new_entry
@@ -197,23 +201,13 @@ impl HistoryStore {
     }
 
     fn persist(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let payload = HistoryFile {
             version: HISTORY_VERSION,
             entries: self.entries.clone(),
         };
         let serialized = serde_json::to_string_pretty(&payload)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp_path, &self.path)?;
-        Ok(())
+        write_atomic_json(&self.path, &serialized)
     }
 }
 
@@ -263,6 +257,9 @@ mod tests {
         assert_eq!(store.entries().len(), MAX_HISTORY_ENTRIES);
         assert_eq!(store.entries()[0].action, "Action 25");
         assert_eq!(store.entries()[19].action, "Action 6");
+        let unique_ids: std::collections::HashSet<&str> =
+            store.entries().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), MAX_HISTORY_ENTRIES);
 
         let reloaded = HistoryStore::load_from_path(path);
         assert!(!reloaded.recovered_from_corrupt);

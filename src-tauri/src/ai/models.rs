@@ -1,4 +1,4 @@
-use crate::ai::provider::ReasoningMode;
+use crate::ai::provider::{ProviderKind, ReasoningMode};
 use crate::dto::ModelOptionDto;
 
 pub struct CuratedModel {
@@ -12,6 +12,7 @@ pub struct CuratedModel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningModeConst {
+    Omit,
     EffortNone,
     Disabled,
 }
@@ -19,6 +20,7 @@ pub enum ReasoningModeConst {
 impl ReasoningModeConst {
     pub fn to_mode(self) -> ReasoningMode {
         match self {
+            Self::Omit => ReasoningMode::Omit,
             Self::EffortNone => ReasoningMode::EffortNone,
             Self::Disabled => ReasoningMode::Disabled,
         }
@@ -69,9 +71,73 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
     },
 ];
 
-pub fn curated_model_dtos() -> Vec<ModelOptionDto> {
-    CURATED_MODELS
-        .iter()
+pub const OPENAI_CURATED_MODELS: &[CuratedModel] = &[
+    CuratedModel {
+        id: "gpt-4.1-mini",
+        label: "GPT-4.1 mini",
+        input_cost_per_million: 0.40,
+        output_cost_per_million: 1.60,
+        note: "Fast, accurate direct OpenAI edits",
+        reasoning: ReasoningModeConst::Omit,
+    },
+    CuratedModel {
+        id: "gpt-4.1-nano",
+        label: "GPT-4.1 nano",
+        input_cost_per_million: 0.10,
+        output_cost_per_million: 0.40,
+        note: "Fastest low-cost OpenAI tier",
+        reasoning: ReasoningModeConst::Omit,
+    },
+    CuratedModel {
+        id: "gpt-4o-mini",
+        label: "GPT-4o mini",
+        input_cost_per_million: 0.15,
+        output_cost_per_million: 0.60,
+        note: "Reliable lightweight OpenAI tier",
+        reasoning: ReasoningModeConst::Omit,
+    },
+];
+
+pub const ANTHROPIC_CURATED_MODELS: &[CuratedModel] = &[
+    CuratedModel {
+        id: "claude-haiku-4-5",
+        label: "Claude Haiku 4.5",
+        input_cost_per_million: 1.00,
+        output_cost_per_million: 5.00,
+        note: "Fast direct Claude model for crisp edits",
+        reasoning: ReasoningModeConst::Omit,
+    },
+    CuratedModel {
+        id: "claude-sonnet-4-5",
+        label: "Claude Sonnet 4.5",
+        input_cost_per_million: 3.00,
+        output_cost_per_million: 15.00,
+        note: "Stronger tone and clarity control",
+        reasoning: ReasoningModeConst::Omit,
+    },
+];
+
+pub const GEMINI_CURATED_MODELS: &[CuratedModel] = &[
+    CuratedModel {
+        id: "gemini-2.5-flash-lite",
+        label: "Gemini 2.5 Flash-Lite",
+        input_cost_per_million: 0.10,
+        output_cost_per_million: 0.40,
+        note: "Fastest low-cost direct Gemini tier",
+        reasoning: ReasoningModeConst::Omit,
+    },
+    CuratedModel {
+        id: "gemini-2.5-flash",
+        label: "Gemini 2.5 Flash",
+        input_cost_per_million: 0.30,
+        output_cost_per_million: 2.50,
+        note: "Balanced direct Gemini tier",
+        reasoning: ReasoningModeConst::Omit,
+    },
+];
+
+fn map_curated(list: &[CuratedModel]) -> Vec<ModelOptionDto> {
+    list.iter()
         .map(|m| ModelOptionDto {
             id: m.id.to_string(),
             label: m.label.to_string(),
@@ -81,6 +147,16 @@ pub fn curated_model_dtos() -> Vec<ModelOptionDto> {
             reasoning: m.reasoning.to_mode(),
         })
         .collect()
+}
+
+pub fn curated_models_for_provider(provider: ProviderKind) -> Vec<ModelOptionDto> {
+    match provider {
+        ProviderKind::OpenRouter => map_curated(CURATED_MODELS),
+        ProviderKind::OpenAi => map_curated(OPENAI_CURATED_MODELS),
+        ProviderKind::Anthropic => map_curated(ANTHROPIC_CURATED_MODELS),
+        ProviderKind::Gemini => map_curated(GEMINI_CURATED_MODELS),
+        ProviderKind::Ollama | ProviderKind::LmStudio => Vec::new(),
+    }
 }
 
 pub fn reasoning_mode_for_model(
@@ -96,7 +172,6 @@ pub fn reasoning_mode_for_model(
 const EFFORT_RANK: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
 
 /// Derives `ReasoningMode` from a model's OpenRouter catalog `reasoning` object (rules 0–3 in §3).
-#[allow(dead_code)]
 pub fn derive_reasoning_mode_from_catalog(reasoning: Option<&serde_json::Value>) -> ReasoningMode {
     let Some(obj) = reasoning.and_then(serde_json::Value::as_object) else {
         return ReasoningMode::Omit;
@@ -157,6 +232,16 @@ mod tests {
             reasoning_mode_for_model("qwen/qwen3.7-flash", None),
             ReasoningMode::Disabled
         );
+    }
+
+    #[test]
+    fn curated_lists_exist_for_direct_cloud_providers() {
+        assert!(!curated_models_for_provider(ProviderKind::OpenRouter).is_empty());
+        assert!(!curated_models_for_provider(ProviderKind::OpenAi).is_empty());
+        assert!(!curated_models_for_provider(ProviderKind::Anthropic).is_empty());
+        assert!(!curated_models_for_provider(ProviderKind::Gemini).is_empty());
+        assert!(curated_models_for_provider(ProviderKind::Ollama).is_empty());
+        assert!(curated_models_for_provider(ProviderKind::LmStudio).is_empty());
     }
 
     #[test]
