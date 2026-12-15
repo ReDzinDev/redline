@@ -135,11 +135,11 @@ pub fn validate_local_base_url(raw: &str) -> Result<String, AiError> {
             ),
         });
     }
-    let path = url.path().trim_end_matches('/');
+    let path = url.path().trim_end_matches('/').to_string();
     if path.is_empty() {
         url.set_path("/v1");
     } else {
-        url.set_path(path);
+        url.set_path(&path);
     }
     Ok(url.to_string().trim_end_matches('/').to_string())
 }

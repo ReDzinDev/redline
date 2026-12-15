@@ -513,8 +513,8 @@ pub fn resize_popup(app: &AppHandle, expanded: bool) -> tauri::Result<()> {
     };
 
     {
-        let mut popup = app
-            .state::<AppState>()
+        let state = app.state::<AppState>();
+        let mut popup = state
             .popup
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

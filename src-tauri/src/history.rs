@@ -257,8 +257,9 @@ mod tests {
         assert_eq!(store.entries().len(), MAX_HISTORY_ENTRIES);
         assert_eq!(store.entries()[0].action, "Action 25");
         assert_eq!(store.entries()[19].action, "Action 6");
+        let entries = store.entries();
         let unique_ids: std::collections::HashSet<&str> =
-            store.entries().iter().map(|e| e.id.as_str()).collect();
+            entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(unique_ids.len(), MAX_HISTORY_ENTRIES);
 
         let reloaded = HistoryStore::load_from_path(path);
