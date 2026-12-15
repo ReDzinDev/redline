@@ -1,0 +1,348 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  ActionRequestDto,
+  PopupSessionEvent,
+  RewriteStreamEvent,
+  SettingsDto,
+} from "../lib/ipc";
+import type { ThemePreference } from "../lib/theme";
+
+const mocks = vi.hoisted(() => ({
+  sessionHandler: null as ((evt: PopupSessionEvent) => void) | null,
+  themeHandler: null as ((theme: ThemePreference) => void) | null,
+  streamHandler: null as ((evt: RewriteStreamEvent) => void) | null,
+  lastRequestId: 0,
+  getSettings: vi.fn(),
+  lintText: vi.fn(),
+  rewriteText: vi.fn(),
+  cancelRewrite: vi.fn(),
+  resizePopup: vi.fn(),
+  setPopupHasProgress: vi.fn(),
+  minimizePopup: vi.fn(),
+  startPopupDrag: vi.fn(),
+  acceptPopupResult: vi.fn(),
+  dismissPopup: vi.fn(),
+  copyToClipboard: vi.fn(),
+  openInEditor: vi.fn(),
+  openSettings: vi.fn(),
+  addDictionaryWord: vi.fn(),
+  toggleLintRule: vi.fn(),
+}));
+
+vi.mock("../lib/ipc", () => ({
+  isApiError: (v: unknown) => typeof v === "object" && v !== null && "code" in v,
+  getSettings: (...args: unknown[]) => mocks.getSettings(...args),
+  lintText: (...args: unknown[]) => mocks.lintText(...args),
+  rewriteText: (
+    reqId: number,
+    text: string,
+    action: ActionRequestDto,
+    onEvent: (evt: RewriteStreamEvent) => void,
+  ) => {
+    mocks.lastRequestId = reqId;
+    mocks.streamHandler = onEvent;
+    return mocks.rewriteText(reqId, text, action, onEvent);
+  },
+  cancelRewrite: (...args: unknown[]) => mocks.cancelRewrite(...args),
+  resizePopup: (...args: unknown[]) => mocks.resizePopup(...args),
+  setPopupHasProgress: (...args: unknown[]) => mocks.setPopupHasProgress(...args),
+  minimizePopup: (...args: unknown[]) => mocks.minimizePopup(...args),
+  startPopupDrag: (...args: unknown[]) => mocks.startPopupDrag(...args),
+  acceptPopupResult: (...args: unknown[]) => mocks.acceptPopupResult(...args),
+  dismissPopup: (...args: unknown[]) => mocks.dismissPopup(...args),
+  copyToClipboard: (...args: unknown[]) => mocks.copyToClipboard(...args),
+  openInEditor: (...args: unknown[]) => mocks.openInEditor(...args),
+  openSettings: (...args: unknown[]) => mocks.openSettings(...args),
+  addDictionaryWord: (...args: unknown[]) => mocks.addDictionaryWord(...args),
+  toggleLintRule: (...args: unknown[]) => mocks.toggleLintRule(...args),
+  listenPopupSession: (handler: (evt: PopupSessionEvent) => void) => {
+    mocks.sessionHandler = handler;
+    return Promise.resolve(() => {});
+  },
+  listenThemeChanged: (handler: (theme: ThemePreference) => void) => {
+    mocks.themeHandler = handler;
+    return Promise.resolve(() => {});
+  },
+}));
+
+import { PopupApp } from "./App";
+
+const BASE_SETTINGS: SettingsDto = {
+  hotkey: "Ctrl+Alt+G",
+  provider: "openrouter",
+  model: "anthropic/claude-haiku-5.5",
+  customModelId: null,
+  providerModels: {},
+  ollamaBaseUrl: "http://127.0.0.1:11434/v1",
+  lmstudioBaseUrl: "http://127.0.0.1:1234/v1",
+  denyDataCollection: true,
+  requireZdr: false,
+  historyEnabled: true,
+  autoRunAction: null,
+  dialect: "american",
+  theme: "system",
+  personalDictionary: [],
+  disabledLintRules: [],
+  recentCustomInstructions: [],
+  welcomeCompleted: true,
+};
+
+function emitReady(text = "Teh quick brown fox.") {
+  act(() => {
+    mocks.sessionHandler?.({
+      phase: "ready",
+      sessionId: 7,
+      sourceApp: "notepad.exe",
+      text,
+      recentCustomInstructions: [],
+      autoRunAction: null,
+    });
+  });
+}
+
+describe("PopupApp integration", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.sessionHandler = null;
+    mocks.themeHandler = null;
+    mocks.streamHandler = null;
+    document.documentElement.removeAttribute("data-theme");
+
+    mocks.getSettings.mockResolvedValue(BASE_SETTINGS);
+    mocks.lintText.mockImplementation((_text: string, reqId: number) =>
+      Promise.resolve({ requestId: reqId, english: true, lints: [] }),
+    );
+    mocks.rewriteText.mockResolvedValue(undefined);
+    mocks.cancelRewrite.mockResolvedValue(undefined);
+    mocks.resizePopup.mockResolvedValue(undefined);
+    mocks.setPopupHasProgress.mockResolvedValue(undefined);
+    mocks.minimizePopup.mockResolvedValue(undefined);
+    mocks.startPopupDrag.mockResolvedValue(undefined);
+    mocks.acceptPopupResult.mockResolvedValue({ outcome: "pasted" });
+    mocks.dismissPopup.mockResolvedValue(undefined);
+    mocks.copyToClipboard.mockResolvedValue(undefined);
+    mocks.openInEditor.mockResolvedValue(undefined);
+    mocks.openSettings.mockResolvedValue(undefined);
+    mocks.addDictionaryWord.mockResolvedValue(BASE_SETTINGS);
+    mocks.toggleLintRule.mockResolvedValue(BASE_SETTINGS);
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("blurs mouse-clicked action buttons so Enter replaces immediately after completion", async () => {
+    render(<PopupApp />);
+    emitReady("Hello wrld.");
+
+    await waitFor(() => expect(mocks.setPopupHasProgress).toHaveBeenCalledWith(false));
+
+    const improveBtn = screen.getByRole("button", { name: /Improve/i });
+    improveBtn.focus();
+    fireEvent.click(improveBtn, { detail: 1 });
+
+    expect(document.activeElement).not.toBe(improveBtn);
+    await waitFor(() => expect(mocks.setPopupHasProgress).toHaveBeenCalledWith(true));
+
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "Hello world.",
+        modelUsed: "anthropic/claude-haiku-5.5",
+        costUsd: 0.0001,
+        elapsedMs: 400,
+        unchanged: false,
+      });
+    });
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
+        7,
+        "Hello world.",
+        expect.objectContaining({ original: "Hello wrld." }),
+      ),
+    );
+  });
+
+  it("stops an active stream on first Escape and only dismisses on second Escape", async () => {
+    render(<PopupApp />);
+    emitReady("Draft sentence.");
+
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() => expect(screen.getByText(/Streaming/i)).toBeInTheDocument());
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(mocks.cancelRewrite).toHaveBeenCalled();
+    expect(mocks.dismissPopup).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByText(/Streaming/i)).not.toBeInTheDocument());
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(mocks.dismissPopup).toHaveBeenCalledWith(true);
+  });
+
+  it("passes completed AI text on Ctrl+E and supports Refine chaining and inline Edit", async () => {
+    render(<PopupApp />);
+    emitReady("Original rough sentence.");
+
+    fireEvent.keyDown(window, { key: "1" });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "Improved polished sentence.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: null,
+        elapsedMs: 320,
+        unchanged: false,
+      });
+    });
+
+    // Ctrl+E sends the completed AI result rather than discarding it.
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    expect(mocks.openInEditor).toHaveBeenCalledWith("Improved polished sentence.");
+
+    // Clicking a Refine chip feeds the AI output as input to the next rewrite.
+    const shorterChip = screen.getByRole("button", { name: "Shorter" });
+    fireEvent.click(shorterChip, { detail: 1 });
+    expect(mocks.rewriteText).toHaveBeenLastCalledWith(
+      mocks.lastRequestId,
+      "Improved polished sentence.",
+      { kind: "shorten" },
+      expect.any(Function),
+    );
+
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "Polished sentence.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: null,
+        elapsedMs: 250,
+        unchanged: false,
+      });
+    });
+
+    // Inline Edit lets the user tweak the AI result before replacing.
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }), { detail: 1 });
+    const editBox = screen.getByLabelText("Edit AI result");
+    fireEvent.change(editBox, { target: { value: "Polished custom sentence." } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }), { detail: 1 });
+    fireEvent.click(screen.getByRole("button", { name: /Replace/i }), { detail: 1 });
+
+    await waitFor(() =>
+      expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
+        7,
+        "Polished custom sentence.",
+        expect.objectContaining({ original: "Original rough sentence." }),
+      ),
+    );
+  });
+
+  it("preserves Harper fixes on Enter even if a follow-up AI rewrite returns unchanged", async () => {
+    mocks.lintText.mockImplementation((text: string, reqId: number) =>
+      Promise.resolve({
+        requestId: reqId,
+        english: true,
+        lints:
+          text === "Teh cat sat."
+            ? [
+                {
+                  id: "l1",
+                  start: 0,
+                  end: 3,
+                  flagged: "Teh",
+                  category: "spelling",
+                  kind: "Spelling",
+                  ruleName: "SpellCheck",
+                  message: "Did you mean The?",
+                  suggestions: [{ label: "The", replacement: "The" }],
+                },
+              ]
+            : [],
+      }),
+    );
+
+    render(<PopupApp />);
+    emitReady("Teh cat sat.");
+
+    const fixBtn = await screen.findByRole("button", { name: "The" });
+    fireEvent.click(fixBtn, { detail: 1 });
+
+    fireEvent.keyDown(window, { key: "2" });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "The cat sat.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: 0,
+        elapsedMs: 200,
+        unchanged: true,
+      });
+    });
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
+        7,
+        "The cat sat.",
+        expect.objectContaining({ original: "Teh cat sat." }),
+      ),
+    );
+  });
+
+  it("supports + Dict, Hide rule, and live theme updates", async () => {
+    mocks.lintText.mockImplementation((_text: string, reqId: number) =>
+      Promise.resolve({
+        requestId: reqId,
+        english: true,
+        lints: [
+          {
+            id: "spell-1",
+            start: 0,
+            end: 7,
+            flagged: "Redline",
+            category: "spelling",
+            kind: "Spelling",
+            ruleName: "SpellCheck",
+            message: "Unknown word",
+            suggestions: [{ label: "Headline", replacement: "Headline" }],
+          },
+          {
+            id: "rule-1",
+            start: 8,
+            end: 15,
+            flagged: "fox fox",
+            category: "grammar",
+            kind: "Repetition",
+            ruleName: "RepeatedWords",
+            message: "Repeated word",
+            suggestions: [{ label: "fox", replacement: "fox" }],
+          },
+        ],
+      }),
+    );
+
+    render(<PopupApp />);
+    emitReady("Redline fox fox.");
+
+    const dictBtn = await screen.findByRole("button", { name: "+ Dict" });
+    fireEvent.click(dictBtn, { detail: 1 });
+    await waitFor(() => expect(mocks.addDictionaryWord).toHaveBeenCalledWith("Redline"));
+
+    const hideRuleBtn = screen.getByRole("button", { name: "Hide rule" });
+    fireEvent.click(hideRuleBtn, { detail: 1 });
+    await waitFor(() => expect(mocks.toggleLintRule).toHaveBeenCalledWith("RepeatedWords", false));
+
+    act(() => {
+      mocks.themeHandler?.("dark");
+    });
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+  });
+});
