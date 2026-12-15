@@ -8,10 +8,12 @@ import {
   isLatestLintResponse,
   popUndo,
   pushUndo,
+  sliceVisibleCards,
   type LintDto,
   type SuggestionDto,
 } from "../lib/grammarLogic";
 import {
+  addDictionaryWord,
   cancelRewrite,
   copyToClipboard,
   isApiError,
@@ -19,15 +21,18 @@ import {
   openExternalUrl,
   recordHistoryEntry,
   rewriteText,
+  toggleLintRule,
   type ActionKind,
   type ActionRequestDto,
+  type SettingsDto,
   type ToneOption,
 } from "../lib/ipc";
 import { MESSAGES } from "../lib/messages";
-import { formatSourceAppLabel } from "../lib/popupLogic";
+import { formatSourceAppLabel, isEditableTarget } from "../lib/popupLogic";
 
 const EDITOR_MAX_CHARS = 40_000;
 const LINT_DEBOUNCE_MS = 300;
+const COPIED_RESET_MS = 2000;
 
 const INITIAL_RESULT: ResultState = {
   status: "idle",
@@ -51,21 +56,31 @@ function labelForAction(req: ActionRequestDto): string {
   return MESSAGES.actions.find((a) => a.kind === req.kind)?.label ?? req.kind;
 }
 
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
 interface WriteTabProps {
   text: string;
   sourceApp: string | null;
+  draftRevision?: number;
   recentCustom: string[];
   onTextChange: (next: string) => void;
   onRecentCustomChange: (next: string[]) => void;
+  onSettingsChange?: (next: SettingsDto) => void;
   onOpenSettings: () => void;
 }
 
 export function WriteTab({
   text,
   sourceApp,
+  draftRevision = 0,
   recentCustom,
   onTextChange,
   onRecentCustomChange,
+  onSettingsChange,
   onOpenSettings,
 }: WriteTabProps) {
   const [lintLoading, setLintLoading] = useState(false);
@@ -76,14 +91,48 @@ export function WriteTab({
   const [subMode, setSubMode] = useState<"none" | "tone" | "custom">("none");
   const [customInput, setCustomInput] = useState("");
   const [activeAction, setActiveAction] = useState<ActionRequestDto | null>(null);
+  const [lastRewriteInput, setLastRewriteInput] = useState("");
   const [result, setResult] = useState<ResultState>(INITIAL_RESULT);
   const [showDiff, setShowDiff] = useState(false);
+  const [editingResult, setEditingResult] = useState(false);
   const [copied, setCopied] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lintReqIdRef = useRef(0);
   const aiReqIdRef = useRef(0);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerLintNow = useCallback((targetText: string) => {
+    if (targetText.trim().length === 0) {
+      lintReqIdRef.current += 1;
+      setLints([]);
+      setLintEnglish(true);
+      setLintLoading(false);
+      return;
+    }
+    const reqId = ++lintReqIdRef.current;
+    setLintLoading(true);
+    lintText(targetText, reqId)
+      .then((res) => {
+        if (!isLatestLintResponse(res.requestId, lintReqIdRef.current)) return;
+        setLintEnglish(res.english);
+        setLints(res.lints);
+        setLintLoading(false);
+      })
+      .catch(() => {
+        if (reqId !== lintReqIdRef.current) return;
+        setLintLoading(false);
+      });
+  }, []);
 
   // Debounced 300ms Harper linting with stale-response drop.
   useEffect(() => {
@@ -94,46 +143,51 @@ export function WriteTab({
     }
 
     const timer = window.setTimeout(() => {
-      const reqId = ++lintReqIdRef.current;
-      setLintLoading(true);
-      lintText(text, reqId)
-        .then((res) => {
-          if (!isLatestLintResponse(res.requestId, lintReqIdRef.current)) return;
-          setLintEnglish(res.english);
-          setLints(res.lints);
-          setLintLoading(false);
-        })
-        .catch(() => {
-          if (reqId !== lintReqIdRef.current) return;
-          setLintLoading(false);
-        });
+      triggerLintNow(text);
     }, LINT_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timer);
-  }, [text]);
-
-  const hasText = text.trim().length > 0;
-  const effectiveLints = hasText ? lints : [];
-  const effectiveEnglish = hasText ? lintEnglish : true;
-  const effectiveLoading = hasText ? lintLoading : false;
+  }, [text, triggerLintNow]);
 
   const clearAiResult = useCallback(() => {
     aiReqIdRef.current += 1;
     cancelRewrite().catch(() => {});
     setActiveAction(null);
+    setLastRewriteInput("");
     setResult(INITIAL_RESULT);
     setShowDiff(false);
+    setEditingResult(false);
     setCopied(false);
     setLiveAnnouncement("");
   }, []);
+
+  // Reset stale AI / undo / ignore state whenever a new external draft is loaded into WriteTab.
+  const prevDraftRevisionRef = useRef(draftRevision);
+  useEffect(() => {
+    if (draftRevision !== prevDraftRevisionRef.current) {
+      prevDraftRevisionRef.current = draftRevision;
+      clearAiResult();
+      setSubMode("none");
+      setIgnoredIds(new Set());
+      setUndoStack([]);
+    }
+  }, [clearAiResult, draftRevision]);
+
+  const hasText = text.trim().length > 0;
+  const effectiveLints = hasText ? lints : [];
+  const effectiveEnglish = hasText ? lintEnglish : true;
+  const effectiveLoading = hasText ? lintLoading : false;
+  const { visible: visibleLints, fixableCount } = sliceVisibleCards(effectiveLints, ignoredIds);
 
   const runAction = useCallback((currentText: string, req: ActionRequestDto) => {
     if (currentText.trim().length === 0 || currentText.length > EDITOR_MAX_CHARS) return;
     const nextRequestId = ++aiReqIdRef.current;
     const actionLabel = labelForAction(req);
     setActiveAction(req);
+    setLastRewriteInput(currentText);
     setSubMode("none");
     setShowDiff(false);
+    setEditingResult(false);
     setCopied(false);
     setLiveAnnouncement("");
     setResult({
@@ -217,6 +271,14 @@ export function WriteTab({
     [onRecentCustomChange, recentCustom, runAction, text],
   );
 
+  const handleRefine = useCallback(
+    (req: ActionRequestDto) => {
+      if (result.status !== "complete" || result.text.trim().length === 0) return;
+      runAction(result.text, req);
+    },
+    [result.status, result.text, runAction],
+  );
+
   const handleApplyLint = useCallback(
     (lint: LintDto, suggestion: SuggestionDto) => {
       const nextText = applySingleFix(text, lint, suggestion);
@@ -243,6 +305,30 @@ export function WriteTab({
     onTextChange(previousText);
     if (result.status !== "idle") clearAiResult();
   }, [clearAiResult, onTextChange, result.status, undoStack]);
+
+  const handleAddToDictionary = useCallback(
+    (word: string) => {
+      addDictionaryWord(word)
+        .then((updated) => {
+          onSettingsChange?.(updated);
+          triggerLintNow(text);
+        })
+        .catch(() => {});
+    },
+    [onSettingsChange, text, triggerLintNow],
+  );
+
+  const handleDisableRule = useCallback(
+    (ruleName: string) => {
+      toggleLintRule(ruleName, false)
+        .then((updated) => {
+          onSettingsChange?.(updated);
+          triggerLintNow(text);
+        })
+        .catch(() => {});
+    },
+    [onSettingsChange, text, triggerLintNow],
+  );
 
   const handleSelectCard = useCallback((lint: LintDto) => {
     const el = textareaRef.current;
@@ -276,22 +362,77 @@ export function WriteTab({
     ],
   );
 
-  // In Write tab, digits/letters type normally; actions trigger on Ctrl+1..Ctrl+6.
+  // Keyboard shortcuts for Write tab: Ctrl+1..6 actions, Esc cancel/close, tone digits, F Fix all.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-      const matched = MESSAGES.actions.find((a) => a.key === e.key);
-      if (matched) {
+      const target = e.target as HTMLElement | null;
+      const tagName = target?.tagName;
+      const isContentEditable = target?.isContentEditable ?? false;
+
+      if (e.key === "Escape") {
+        if (editingResult) {
+          e.preventDefault();
+          setEditingResult(false);
+          return;
+        }
+        if (subMode !== "none") {
+          e.preventDefault();
+          setSubMode("none");
+          return;
+        }
+        if (result.status === "streaming") {
+          e.preventDefault();
+          clearAiResult();
+          return;
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const matched = MESSAGES.actions.find((a) => a.key === e.key);
+        if (matched) {
+          e.preventDefault();
+          handleSelectAction(matched.kind);
+        }
+        return;
+      }
+
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (isEditableTarget(tagName, isContentEditable)) return;
+
+      if (subMode === "tone") {
+        const matchedTone = MESSAGES.tones.find((t) => t.key === e.key);
+        if (matchedTone) {
+          e.preventDefault();
+          handleSelectTone(matchedTone.tone);
+        }
+        return;
+      }
+
+      if (e.key.toLowerCase() === "f" && fixableCount >= 2) {
         e.preventDefault();
-        handleSelectAction(matched.kind);
+        handleFixAll();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSelectAction]);
+  }, [
+    clearAiResult,
+    editingResult,
+    fixableCount,
+    handleFixAll,
+    handleSelectAction,
+    handleSelectTone,
+    result.status,
+    subMode,
+  ]);
 
   const overLimit = text.length > EDITOR_MAX_CHARS;
   const appLabel = sourceApp ? formatSourceAppLabel(sourceApp) : "";
+  const wordCount = countWords(text);
+  // LintCardList already displays `No grammar issues` whenever `canUndo` is true and there are no visible lints.
+  const showEmptyGrammarBanner =
+    !effectiveLoading && effectiveEnglish && visibleLints.length === 0 && undoStack.length === 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -300,6 +441,7 @@ export function WriteTab({
           <div className="flex items-center justify-between gap-2 text-xs text-ink-muted">
             <span>{appLabel ? MESSAGES.write.fromApp(appLabel) : ""}</span>
             <div className="flex items-center gap-2">
+              {wordCount > 0 && <span>{MESSAGES.write.wordCount(wordCount)} ·</span>}
               <span className={overLimit ? "text-status-error" : ""}>
                 {text.length.toLocaleString()} / {EDITOR_MAX_CHARS.toLocaleString()}
               </span>
@@ -350,11 +492,13 @@ export function WriteTab({
                 return next;
               })
             }
+            onAddToDictionary={handleAddToDictionary}
+            onDisableRule={handleDisableRule}
             onFixAll={handleFixAll}
             onUndo={handleUndo}
             onSelectCard={handleSelectCard}
           />
-          {!effectiveLoading && effectiveEnglish && effectiveLints.length === 0 && (
+          {showEmptyGrammarBanner && (
             <p className="text-xs text-ink-muted">{MESSAGES.grammar.noIssues}</p>
           )}
         </aside>
@@ -378,13 +522,32 @@ export function WriteTab({
         originalText={text}
         showDiff={showDiff}
         copied={copied}
+        editing={editingResult}
         onToggleDiff={() => setShowDiff((prev) => !prev)}
+        onToggleEdit={() => {
+          setShowDiff(false);
+          setEditingResult((prev) => !prev);
+        }}
+        onEditResultText={(next) =>
+          setResult((prev) => ({ ...prev, text: next, unchanged: next === text }))
+        }
+        onStop={clearAiResult}
+        onRefine={handleRefine}
         onRetry={() => {
-          if (activeAction) runAction(text, activeAction);
+          if (activeAction) runAction(lastRewriteInput || text, activeAction);
         }}
         onCopy={(val) => {
           copyToClipboard(val)
-            .then(() => setCopied(true))
+            .then(() => {
+              setCopied(true);
+              if (copiedTimerRef.current !== null) {
+                window.clearTimeout(copiedTimerRef.current);
+              }
+              copiedTimerRef.current = window.setTimeout(() => {
+                setCopied(false);
+                copiedTimerRef.current = null;
+              }, COPIED_RESET_MS);
+            })
             .catch(() => {});
         }}
         onOpenSettings={onOpenSettings}

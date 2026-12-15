@@ -19,7 +19,8 @@ export type EnterOutcome = "paste_ai" | "paste_fixed" | "close" | "noop";
  * - Streaming -> noop ("Wait for the result or press Esc")
  * - Error or cut-off AI result -> noop (never falls back to pasting Harper-fixed text)
  * - Complete AI result, different from input -> paste_ai
- * - Complete AI result, same as input -> close ("No changes")
+ * - Complete AI result, same as input, with Harper fixes already applied -> paste_fixed
+ * - Complete AI result, same as input, no Harper fixes -> close ("No changes")
  * - No AI result, Harper fixes applied -> paste_fixed
  * - Nothing changed -> close
  */
@@ -34,7 +35,8 @@ export function resolveEnterAction(ctx: EnterContext): EnterOutcome {
     case "cut_off":
       return "noop";
     case "complete":
-      return ctx.aiUnchanged ? "close" : "paste_ai";
+      if (!ctx.aiUnchanged) return "paste_ai";
+      return ctx.harperFixesApplied ? "paste_fixed" : "close";
     case "idle":
       return ctx.harperFixesApplied ? "paste_fixed" : "close";
   }

@@ -51,13 +51,24 @@ describe("resolveEnterAction (section 4 table)", () => {
     ).toBe("paste_ai");
   });
 
-  it("closes when complete AI result equals the input", () => {
+  it("pastes Harper-fixed text when complete AI result equals already-fixed input", () => {
     expect(
       resolveEnterAction({
         phase: "ready",
         aiStatus: "complete",
         aiUnchanged: true,
         harperFixesApplied: true,
+      }),
+    ).toBe("paste_fixed");
+  });
+
+  it("closes when complete AI result equals the original input with no Harper fixes", () => {
+    expect(
+      resolveEnterAction({
+        phase: "ready",
+        aiStatus: "complete",
+        aiUnchanged: true,
+        harperFixesApplied: false,
       }),
     ).toBe("close");
   });

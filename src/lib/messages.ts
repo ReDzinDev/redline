@@ -1,4 +1,85 @@
-import type { ActionKind, ApiErrorDto, KeyTestResultDto, ToneOption } from "./ipc";
+import type {
+  ActionKind,
+  ActionRequestDto,
+  ApiErrorDto,
+  ExternalUrlTarget,
+  KeyTestResultDto,
+  ProviderKind,
+  ToneOption,
+} from "./ipc";
+import type { ThemePreference } from "./theme";
+
+export interface ProviderMeta {
+  id: ProviderKind;
+  label: string;
+  isLocal: boolean;
+  keyLabel?: string;
+  keyPlaceholder?: string;
+  keysUrlTarget?: ExternalUrlTarget;
+  defaultModel: string;
+  description: string;
+}
+
+export const PROVIDERS: readonly ProviderMeta[] = [
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    isLocal: false,
+    keyLabel: "OpenRouter API key",
+    keyPlaceholder: "sk-or-v1-…",
+    keysUrlTarget: "openrouter_keys",
+    defaultModel: "anthropic/claude-haiku-5.5",
+    description: "One key for Claude, GPT, Gemini, DeepSeek, and Qwen with privacy routing.",
+  },
+  {
+    id: "openai",
+    label: "OpenAI (Direct)",
+    isLocal: false,
+    keyLabel: "OpenAI API key",
+    keyPlaceholder: "sk-…",
+    keysUrlTarget: "openai_keys",
+    defaultModel: "gpt-4.1-mini",
+    description: "Connect directly to api.openai.com using your own OpenAI key.",
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic (Direct)",
+    isLocal: false,
+    keyLabel: "Anthropic API key",
+    keyPlaceholder: "sk-ant-…",
+    keysUrlTarget: "anthropic_keys",
+    defaultModel: "claude-haiku-4-5",
+    description: "Connect directly to api.anthropic.com using your own Anthropic key.",
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini (Direct)",
+    isLocal: false,
+    keyLabel: "Google Gemini API key",
+    keyPlaceholder: "AIza…",
+    keysUrlTarget: "gemini_keys",
+    defaultModel: "gemini-2.5-flash-lite",
+    description: "Connect directly to Google's Gemini API using your AI Studio key.",
+  },
+  {
+    id: "ollama",
+    label: "Ollama (Local)",
+    isLocal: true,
+    defaultModel: "llama3.2",
+    description: "100% local, offline rewrites via your local Ollama server (localhost only).",
+  },
+  {
+    id: "lmstudio",
+    label: "LM Studio (Local)",
+    isLocal: true,
+    defaultModel: "local-model",
+    description: "100% local, offline rewrites via your local LM Studio server (localhost only).",
+  },
+] as const;
+
+export function getProviderMeta(provider: ProviderKind): ProviderMeta {
+  return PROVIDERS.find((p) => p.id === provider) ?? PROVIDERS[0]!;
+}
 
 /**
  * Centralized user-facing copy.
@@ -18,6 +99,8 @@ export const MESSAGES = {
     mainSections: "Main sections",
     aiActions: "AI actions",
     chooseTone: "Choose tone",
+    refineResult: "Refine AI result",
+    editResult: "Edit AI result",
     selectIssue: (category: string, flagged: string) =>
       `Highlight ${category} suggestion for "${flagged}"`,
   },
@@ -44,6 +127,11 @@ export const MESSAGES = {
     { key: "3", tone: "casual" as ToneOption, label: "Casual" },
     { key: "4", tone: "confident" as ToneOption, label: "Confident" },
   ],
+  themes: [
+    { value: "system" as ThemePreference, label: "System (follow Windows)" },
+    { value: "light" as ThemePreference, label: "Light" },
+    { value: "dark" as ThemePreference, label: "Dark" },
+  ],
   dialects: [
     { value: "american", label: "American English" },
     { value: "british", label: "British English" },
@@ -63,8 +151,13 @@ export const MESSAGES = {
     checking: "Checking…",
     englishOnly: "Grammar check: English only",
     fixAll: "Fix all",
+    fixAllTitle: "Apply all spelling and grammar fixes (skips style suggestions)",
     undo: "Undo",
     ignore: "Ignore",
+    addToDictionary: "+ Dict",
+    addToDictionaryTitle: (word: string) => `Add "${word}" to your personal dictionary`,
+    hideRule: "Hide rule",
+    hideRuleTitle: (rule: string) => `Always disable the "${rule}" grammar rule`,
     noIssues: "No grammar issues",
     harperHistoryAction: "Grammar fixes",
     harperHistoryModel: "Harper",
@@ -74,6 +167,14 @@ export const MESSAGES = {
     hideSuggestions: "Hide",
     dialectLabel: "English dialect",
     sectionTitle: "Grammar",
+    personalDictionaryLabel: "Personal dictionary",
+    personalDictionaryPlaceholder: "Add word (e.g. Redline, Tauri)…",
+    addWordButton: "Add",
+    removeWordLabel: (word: string) => `Remove "${word}" from personal dictionary`,
+    personalDictionaryEmpty: "No custom words added yet.",
+    disabledRulesLabel: "Disabled grammar rules",
+    reEnableRuleButton: "Re-enable",
+    disabledRulesEmpty: "All default Harper rules are active.",
   },
   write: {
     placeholder: "Type or paste text to check grammar or run AI actions (Ctrl+1–Ctrl+6)…",
@@ -81,6 +182,7 @@ export const MESSAGES = {
     useThis: "Use this",
     clear: "Clear",
     fromApp: (app: string) => `From ${app}`,
+    wordCount: (words: number) => (words === 1 ? "1 word" : `${words.toLocaleString()} words`),
   },
   history: {
     empty: "No rewrites or grammar fixes recorded yet.",
@@ -88,6 +190,7 @@ export const MESSAGES = {
     clearButton: "Clear history",
     copyOriginal: "Copy original",
     copyResult: "Copy result",
+    openInWrite: "Open in Write",
     copied: "Copied",
     showDiff: "Show diff",
     hideDiff: "Hide diff",
@@ -123,6 +226,22 @@ export const MESSAGES = {
     paste: "Replace ↵",
     replaceTitle: "Replace the selected text in the source app (Enter)",
     copyTitle: "Copy result to your clipboard without replacing",
+    stop: "Stop",
+    edit: "Edit",
+    doneEditing: "Done",
+    refineLabel: "Refine",
+    refineChips: [
+      { label: "Shorter", request: { kind: "shorten" } as ActionRequestDto },
+      { label: "Clearer", request: { kind: "make_clearer" } as ActionRequestDto },
+      {
+        label: "More formal",
+        request: { kind: "change_tone", tone: "professional" } as ActionRequestDto,
+      },
+      {
+        label: "More casual",
+        request: { kind: "change_tone", tone: "casual" } as ActionRequestDto,
+      },
+    ],
     retry: "Retry",
     copy: "Copy",
     copied: "Copied",
@@ -140,7 +259,7 @@ export const MESSAGES = {
     hints: {
       paste: "↵ Replace",
       close: "↵ Close",
-      streaming: "Wait for the result or press Esc",
+      streaming: "Esc Stop",
       cutOffOrError: "Retry or Copy · Esc Close",
       diff: "D Diff",
       editor: "Ctrl+E Editor",
@@ -158,11 +277,14 @@ export const MESSAGES = {
   settings: {
     heading: "Settings",
     generalSectionTitle: "General",
+    themeLabel: "Appearance",
     hotkeyLabel: "Global hotkey",
     hotkeyRecordButton: "Record shortcut",
     hotkeyRecordingPrompt: "Press a shortcut (Esc to cancel)…",
     hotkeyPausedNote: "Hotkey is currently paused from the tray menu.",
     hotkeyConflict: (hotkey: string) => `${hotkey} is used by another app. Pick another shortcut.`,
+    hotkeyInvalid:
+      "Shortcut must include a modifier key (Ctrl, Alt, Shift, or Super) and a valid key.",
     autostartLabel: "Start at login",
     historyEnabledLabel: "Save last 20 entries in History",
     autoRunLabel: "Run this action automatically when the popup opens",
@@ -171,6 +293,18 @@ export const MESSAGES = {
     historyRecovered:
       "Your previous history file couldn't be read, so a fresh list was started (backup saved as history.bad.json).",
     aiSectionTitle: "AI",
+    providerLabel: "AI provider",
+    localReadyBadge: "Local loopback (no key required)",
+    localBaseUrlLabel: "Local server URL (localhost only)",
+    localBaseUrlHelp: "Must point to 127.0.0.1, localhost, or [::1] over HTTP.",
+    saveUrlButton: "Save URL",
+    refreshModelsButton: "Refresh models",
+    refreshingModelsButton: "Refreshing…",
+    localNoModels: "No local models discovered yet — enter a model name or click Refresh models.",
+    localModelLabel: "Model name",
+    localModelPlaceholder: "e.g. llama3.2, qwen2.5:7b",
+    saveModelButton: "Save model",
+    modelOverriddenByCustom: (customId: string) => `Overridden by custom model: ${customId}`,
     apiKeyLabel: "OpenRouter API key",
     apiKeyPlaceholder: "sk-or-v1-…",
     apiKeySavedBadge: "Saved in Windows Credential Manager",
@@ -182,6 +316,8 @@ export const MESSAGES = {
     testingKeyButton: "Testing…",
     keySavedNotice: "Key saved to Windows Credential Manager.",
     keyRemovedNotice: "Key removed from Windows Credential Manager.",
+    providerSavedNotice: (label: string) => `Switched AI provider to ${label}.`,
+    modelSavedNotice: (model: string) => `Using model ${model}.`,
     modelLabel: "Model",
     customModelLabel: "Custom model ID (optional)",
     customModelPlaceholder: "e.g. openai/gpt-6-luna",
@@ -198,6 +334,8 @@ export const MESSAGES = {
     versionLabel: (v: string) => `Redline v${v}`,
     licensesText: "MIT License · Offline grammar powered by Harper (Apache-2.0).",
     openLogFolderButton: "Open log folder",
+    copyDiagnosticsButton: "Copy diagnostics",
+    diagnosticsCopied: "Diagnostics copied",
     repoLinkButton: "GitHub repository",
     updater: {
       checkButton: "Check for updates",
@@ -227,6 +365,12 @@ export const MESSAGES = {
       }
       const usageSuffix = usageParts.length > 0 ? ` · key spend: ${usageParts.join(" / ")}` : "";
       return `Key valid — ${name}${limit}${usageSuffix}`;
+    },
+    formatConnectionTestSuccess: (provider: ProviderKind, res: KeyTestResultDto): string => {
+      if (provider === "openrouter") {
+        return MESSAGES.settings.formatKeyTestSuccess(res);
+      }
+      return res.label ? `Connected — ${res.label}` : "Connection verified.";
     },
   },
 } as const;
@@ -262,19 +406,20 @@ export function formatApiError(err: ApiErrorDto): {
   switch (err.code) {
     case "ai_no_key":
       return {
-        headline: "Add an OpenRouter key to use AI actions. Grammar checks work without one.",
+        headline: "Add an API key in Settings to use AI actions. Grammar checks work without one.",
         detail: null,
         nextStep: "settings",
       };
     case "ai_bad_request":
       return {
-        headline: "OpenRouter couldn't run this request.",
+        headline: "The AI provider couldn't run this request.",
         detail: err.detail,
         nextStep: "settings",
       };
     case "ai_unauthorized":
       return {
-        headline: "OpenRouter didn't accept the key. If the key is correct, try again in a minute.",
+        headline:
+          "The provider didn't accept the key. If the key is correct, try again in a minute.",
         detail: err.detail,
         nextStep: "settings",
       };
@@ -292,7 +437,7 @@ export function formatApiError(err: ApiErrorDto): {
       };
     case "ai_forbidden":
       return {
-        headline: "OpenRouter blocked this request.",
+        headline: "The provider blocked this request.",
         detail: err.detail,
         nextStep: "try_another_model",
       };
@@ -319,7 +464,7 @@ export function formatApiError(err: ApiErrorDto): {
       };
     case "ai_network":
       return {
-        headline: "Can't reach OpenRouter or it took too long.",
+        headline: "Can't reach the AI provider or it took too long.",
         detail: err.detail,
         nextStep: "retry",
       };
@@ -360,9 +505,33 @@ export function formatApiError(err: ApiErrorDto): {
         detail: err.detail,
         nextStep: "settings",
       };
+    case "invalid_provider":
+      return {
+        headline: "Choose a supported AI provider.",
+        detail: err.detail,
+        nextStep: "settings",
+      };
+    case "invalid_dictionary_word":
+      return {
+        headline: "Enter a single word containing letters.",
+        detail: err.detail,
+        nextStep: "none",
+      };
+    case "invalid_lint_rule":
+      return {
+        headline: "Couldn't update that grammar rule.",
+        detail: err.detail,
+        nextStep: "none",
+      };
     case "invalid_action":
       return {
         headline: "Couldn't run that action.",
+        detail: err.detail,
+        nextStep: "none",
+      };
+    case "hotkey_invalid":
+      return {
+        headline: MESSAGES.settings.hotkeyInvalid,
         detail: err.detail,
         nextStep: "none",
       };

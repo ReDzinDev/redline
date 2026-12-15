@@ -1,10 +1,13 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { LintResponseDto } from "./grammarLogic";
+import type { ThemePreference } from "./theme";
 
 /**
  * Typed wrappers around Tauri commands and events (mirrored from src-tauri/src/dto.rs).
  */
+export type ProviderKind = "openrouter" | "openai" | "anthropic" | "gemini" | "ollama" | "lmstudio";
+
 export type ErrorCode =
   | "nothing_selected"
   | "elevated_target"
@@ -12,9 +15,13 @@ export type ErrorCode =
   | "clipboard_busy"
   | "focus_restore_failed"
   | "hotkey_conflict"
+  | "hotkey_invalid"
   | "secret_store_error"
   | "settings_save_failed"
   | "invalid_model"
+  | "invalid_provider"
+  | "invalid_dictionary_word"
+  | "invalid_lint_rule"
   | "invalid_action"
   | "autostart_error"
   | "opener_error"
@@ -44,6 +51,8 @@ export interface ApiErrorDto {
 
 export interface AppStatusDto {
   hasApiKey: boolean;
+  activeProvider: ProviderKind;
+  providerKeyStatus: Record<string, boolean>;
   hotkey: string;
   hotkeyConflict: string | null;
   hotkeyPaused: boolean;
@@ -56,13 +65,20 @@ export interface AppStatusDto {
 
 export interface SettingsDto {
   hotkey: string;
+  provider: ProviderKind;
   model: string;
   customModelId: string | null;
+  providerModels: Record<string, string>;
+  ollamaBaseUrl: string;
+  lmstudioBaseUrl: string;
   denyDataCollection: boolean;
   requireZdr: boolean;
   historyEnabled: boolean;
   autoRunAction: string | null;
   dialect: string;
+  theme: ThemePreference;
+  personalDictionary: string[];
+  disabledLintRules: string[];
   recentCustomInstructions: string[];
   welcomeCompleted: boolean;
 }
@@ -93,6 +109,26 @@ export interface UsageSummaryDto {
   last7Days: UsagePeriodDto;
   last30Days: UsagePeriodDto;
   recoveredFromCorrupt: boolean;
+}
+
+export interface DiagnosticsSummaryDto {
+  appVersion: string;
+  os: string;
+  arch: string;
+  activeProvider: string;
+  activeModel: string;
+  dialect: string;
+  theme: string;
+  hotkey: string;
+  hotkeyPaused: boolean;
+  hotkeyConflict: string | null;
+  autostartEnabled: boolean;
+  hasApiKey: boolean;
+  dictionaryWordCount: number;
+  disabledRuleCount: number;
+  historyEnabled: boolean;
+  settingsRecovered: boolean;
+  historyRecovered: boolean;
 }
 
 export interface UpdateCheckDto {
@@ -195,7 +231,13 @@ export interface PendingEditorDraft {
   sourceApp: string | null;
 }
 
-export type ExternalUrlTarget = "repo" | "openrouter_keys" | "openrouter_credits";
+export type ExternalUrlTarget =
+  | "repo"
+  | "openrouter_keys"
+  | "openrouter_credits"
+  | "openai_keys"
+  | "anthropic_keys"
+  | "gemini_keys";
 export type MainTab = "write" | "history" | "settings";
 
 export function isApiError(value: unknown): value is ApiErrorDto {
@@ -215,26 +257,46 @@ export function getSettings(): Promise<SettingsDto> {
   return invoke<SettingsDto>("get_settings");
 }
 
-export function getCuratedModels(): Promise<ModelOptionDto[]> {
-  return invoke<ModelOptionDto[]>("get_curated_models");
+export function getCuratedModels(provider?: ProviderKind): Promise<ModelOptionDto[]> {
+  return invoke<ModelOptionDto[]>("get_curated_models", { provider: provider ?? null });
 }
 
-export function saveApiKey(key: string): Promise<boolean> {
-  return invoke<boolean>("save_api_key", { key });
+export function saveApiKey(key: string, provider?: ProviderKind): Promise<boolean> {
+  return invoke<boolean>("save_api_key", { key, provider: provider ?? null });
 }
 
-export function deleteApiKey(): Promise<boolean> {
-  return invoke<boolean>("delete_api_key");
+export function deleteApiKey(provider?: ProviderKind): Promise<boolean> {
+  return invoke<boolean>("delete_api_key", { provider: provider ?? null });
 }
 
-export function testApiKey(key?: string): Promise<KeyTestResultDto> {
+export function testApiKey(
+  key?: string,
+  provider?: ProviderKind,
+  baseUrl?: string,
+): Promise<KeyTestResultDto> {
   return invoke<KeyTestResultDto>("test_api_key", {
     key: key && key.trim().length > 0 ? key.trim() : null,
+    provider: provider ?? null,
+    baseUrl: baseUrl && baseUrl.trim().length > 0 ? baseUrl.trim() : null,
   });
 }
 
-export function saveModel(model: string): Promise<SettingsDto> {
-  return invoke<SettingsDto>("save_model", { model });
+export function listLocalModels(provider: ProviderKind, baseUrl?: string): Promise<string[]> {
+  return invoke<string[]>("list_local_models", {
+    provider,
+    baseUrl: baseUrl && baseUrl.trim().length > 0 ? baseUrl.trim() : null,
+  });
+}
+
+export function saveProvider(provider: ProviderKind, baseUrl?: string): Promise<SettingsDto> {
+  return invoke<SettingsDto>("save_provider", {
+    provider,
+    baseUrl: baseUrl && baseUrl.trim().length > 0 ? baseUrl.trim() : null,
+  });
+}
+
+export function saveModel(model: string, provider?: ProviderKind): Promise<SettingsDto> {
+  return invoke<SettingsDto>("save_model", { model, provider: provider ?? null });
 }
 
 export function saveCustomModel(customModelId: string | null): Promise<SettingsDto> {
@@ -250,6 +312,22 @@ export function savePrivacy(
 
 export function saveDialect(dialect: string): Promise<SettingsDto> {
   return invoke<SettingsDto>("save_dialect", { dialect });
+}
+
+export function saveTheme(theme: ThemePreference): Promise<SettingsDto> {
+  return invoke<SettingsDto>("save_theme", { theme });
+}
+
+export function addDictionaryWord(word: string): Promise<SettingsDto> {
+  return invoke<SettingsDto>("add_dictionary_word", { word });
+}
+
+export function removeDictionaryWord(word: string): Promise<SettingsDto> {
+  return invoke<SettingsDto>("remove_dictionary_word", { word });
+}
+
+export function toggleLintRule(ruleName: string, enabled: boolean): Promise<SettingsDto> {
+  return invoke<SettingsDto>("toggle_lint_rule", { ruleName, enabled });
 }
 
 export function saveHotkey(hotkey: string): Promise<SettingsDto> {
@@ -286,6 +364,10 @@ export function getUsageSummary(): Promise<UsageSummaryDto> {
 
 export function resetUsage(): Promise<UsageSummaryDto> {
   return invoke<UsageSummaryDto>("reset_usage");
+}
+
+export function getDiagnosticsSummary(): Promise<DiagnosticsSummaryDto> {
+  return invoke<DiagnosticsSummaryDto>("get_diagnostics_summary");
 }
 
 export function checkForUpdate(): Promise<UpdateCheckDto> {
@@ -345,6 +427,10 @@ export function resizePopup(expanded: boolean): Promise<void> {
   return invoke<void>("resize_popup", { expanded });
 }
 
+export function setPopupHasProgress(hasProgress: boolean): Promise<void> {
+  return invoke<void>("set_popup_has_progress", { hasProgress });
+}
+
 export function minimizePopup(): Promise<void> {
   return invoke<void>("minimize_popup");
 }
@@ -385,6 +471,12 @@ export function takeEditorDraft(): Promise<PendingEditorDraft | null> {
   return invoke<PendingEditorDraft | null>("take_editor_draft");
 }
 
+export function takePendingMainTab(): Promise<MainTab | null> {
+  return invoke<string | null>("take_pending_main_tab").then((tab) =>
+    tab === "write" || tab === "history" || tab === "settings" ? tab : null,
+  );
+}
+
 export function listenPopupSession(
   handler: (event: PopupSessionEvent) => void,
 ): Promise<UnlistenFn> {
@@ -403,4 +495,20 @@ export function listenEditorLoadDraft(
   handler: (draft: PendingEditorDraft) => void,
 ): Promise<UnlistenFn> {
   return listen<PendingEditorDraft>("editor:load-draft", (evt) => handler(evt.payload));
+}
+
+export function listenThemeChanged(handler: (theme: ThemePreference) => void): Promise<UnlistenFn> {
+  return listen<string>("settings:theme-changed", (evt) => {
+    if (evt.payload === "light" || evt.payload === "dark" || evt.payload === "system") {
+      handler(evt.payload);
+    }
+  });
+}
+
+export function listenHistoryUpdated(handler: () => void): Promise<UnlistenFn> {
+  return listen("history:updated", () => handler());
+}
+
+export function listenTrayStatusChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen("tray:status-changed", () => handler());
 }

@@ -1,51 +1,99 @@
-import { type KeyboardEvent, useEffect, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useState } from "react";
 import {
   getAppStatus,
   getCuratedModels,
   getSettings,
   listenEditorLoadDraft,
   listenMainNavigate,
+  listenThemeChanged,
+  listenTrayStatusChanged,
   takeEditorDraft,
+  takePendingMainTab,
   type AppStatusDto,
   type MainTab,
   type ModelOptionDto,
+  type ProviderKind,
   type SettingsDto,
 } from "../lib/ipc";
 import { MESSAGES } from "../lib/messages";
+import { applyTheme } from "../lib/theme";
 import { HistoryTab } from "./HistoryTab";
 import { SettingsTab } from "./SettingsTab";
 import { WelcomeView } from "./WelcomeView";
 import { WriteTab } from "./WriteTab";
+
+export const WRITE_DRAFT_STORAGE_KEY = "redline.write.draft.v1";
+
+function loadSavedDraft(): string {
+  try {
+    return window.localStorage.getItem(WRITE_DRAFT_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function persistDraft(value: string): void {
+  try {
+    if (value.length === 0) {
+      window.localStorage.removeItem(WRITE_DRAFT_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(WRITE_DRAFT_STORAGE_KEY, value);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
 
 export function MainApp() {
   const [status, setStatus] = useState<AppStatusDto | null>(null);
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [models, setModels] = useState<ModelOptionDto[]>([]);
   const [activeTab, setActiveTab] = useState<MainTab>("write");
-  const [editorText, setEditorText] = useState("");
+  const [editorText, setEditorText] = useState<string>(loadSavedDraft);
   const [editorSourceApp, setEditorSourceApp] = useState<string | null>(null);
+  const [draftRevision, setDraftRevision] = useState(0);
+
+  const handleEditorTextChange = useCallback((next: string) => {
+    setEditorText(next);
+    persistDraft(next);
+  }, []);
+
+  const refreshModelsForProvider = useCallback((provider: ProviderKind) => {
+    getCuratedModels(provider)
+      .then(setModels)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let active = true;
-    Promise.all([getAppStatus(), getSettings(), getCuratedModels(), takeEditorDraft()])
-      .then(([loadedStatus, loadedSettings, loadedModels, draft]) => {
+    Promise.all([getAppStatus(), getSettings(), takeEditorDraft(), takePendingMainTab()])
+      .then(async ([loadedStatus, loadedSettings, draft, pendingTab]) => {
         if (!active) return;
+        applyTheme(loadedSettings.theme);
         setStatus(loadedStatus);
         setSettings(loadedSettings);
+        const loadedModels = await getCuratedModels(loadedSettings.provider).catch(() => []);
+        if (!active) return;
         setModels(loadedModels);
-        if (loadedStatus.hotkeyConflict) {
-          setActiveTab("settings");
-        }
+
         if (draft) {
           setEditorText(draft.text);
+          persistDraft(draft.text);
           setEditorSourceApp(draft.sourceApp);
+          setDraftRevision((r) => r + 1);
           setActiveTab("write");
+        } else if (loadedStatus.hotkeyConflict) {
+          setActiveTab("settings");
+        } else if (pendingTab) {
+          setActiveTab(pendingTab);
         }
       })
       .catch(() => {});
 
     let unlistenNav: (() => void) | null = null;
     let unlistenDraft: (() => void) | null = null;
+    let unlistenTheme: (() => void) | null = null;
+    let unlistenTray: (() => void) | null = null;
 
     listenMainNavigate((tab) => {
       setActiveTab(tab);
@@ -57,7 +105,9 @@ export function MainApp() {
 
     listenEditorLoadDraft((draft) => {
       setEditorText(draft.text);
+      persistDraft(draft.text);
       setEditorSourceApp(draft.sourceApp);
+      setDraftRevision((r) => r + 1);
       setActiveTab("write");
     })
       .then((fn) => {
@@ -65,10 +115,30 @@ export function MainApp() {
       })
       .catch(() => {});
 
+    listenThemeChanged((theme) => {
+      applyTheme(theme);
+    })
+      .then((fn) => {
+        unlistenTheme = fn;
+      })
+      .catch(() => {});
+
+    listenTrayStatusChanged(() => {
+      getAppStatus()
+        .then(setStatus)
+        .catch(() => {});
+    })
+      .then((fn) => {
+        unlistenTray = fn;
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       if (unlistenNav) unlistenNav();
       if (unlistenDraft) unlistenDraft();
+      if (unlistenTheme) unlistenTheme();
+      if (unlistenTray) unlistenTray();
     };
   }, []);
 
@@ -81,7 +151,16 @@ export function MainApp() {
       <WelcomeView
         status={status}
         onComplete={({ hasApiKey, autostartEnabled }) => {
-          setStatus({ ...status, hasApiKey, autostartEnabled, welcomeCompleted: true });
+          setStatus({
+            ...status,
+            hasApiKey,
+            providerKeyStatus: {
+              ...status.providerKeyStatus,
+              openrouter: hasApiKey,
+            },
+            autostartEnabled,
+            welcomeCompleted: true,
+          });
           setSettings({ ...settings, welcomeCompleted: true });
         }}
       />
@@ -162,11 +241,13 @@ export function MainApp() {
           <WriteTab
             text={editorText}
             sourceApp={editorSourceApp}
+            draftRevision={draftRevision}
             recentCustom={settings.recentCustomInstructions}
-            onTextChange={setEditorText}
+            onTextChange={handleEditorTextChange}
             onRecentCustomChange={(next) =>
               setSettings((prev) => (prev ? { ...prev, recentCustomInstructions: next } : prev))
             }
+            onSettingsChange={setSettings}
             onOpenSettings={() => setActiveTab("settings")}
           />
         )}
@@ -178,6 +259,12 @@ export function MainApp() {
             onHistoryCleared={() =>
               setStatus((prev) => (prev ? { ...prev, historyRecovered: false } : prev))
             }
+            onOpenInWrite={(value) => {
+              handleEditorTextChange(value);
+              setEditorSourceApp(null);
+              setDraftRevision((r) => r + 1);
+              setActiveTab("write");
+            }}
           />
         )}
 
@@ -187,7 +274,12 @@ export function MainApp() {
             settings={settings}
             models={models}
             onStatusChange={setStatus}
-            onSettingsChange={setSettings}
+            onSettingsChange={(next) => {
+              if (next.provider !== settings.provider) {
+                refreshModelsForProvider(next.provider);
+              }
+              setSettings(next);
+            }}
           />
         )}
       </div>

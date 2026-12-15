@@ -36,6 +36,10 @@
   --shadow-card: 0 1px 2px rgb(23 23 23 / 0.04);
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --surface-canvas: #141416;

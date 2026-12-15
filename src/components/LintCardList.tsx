@@ -13,6 +13,8 @@ interface LintCardListProps {
   onToggleCollapse?: () => void;
   onApply: (lint: LintDto, suggestion: SuggestionDto) => void;
   onIgnore: (lintId: string) => void;
+  onAddToDictionary?: (word: string) => void;
+  onDisableRule?: (ruleName: string) => void;
   onFixAll: () => void;
   onUndo: () => void;
   onSelectCard?: (lint: LintDto) => void;
@@ -29,6 +31,8 @@ export function LintCardList({
   onToggleCollapse,
   onApply,
   onIgnore,
+  onAddToDictionary,
+  onDisableRule,
   onFixAll,
   onUndo,
   onSelectCard,
@@ -73,7 +77,10 @@ export function LintCardList({
             <button
               type="button"
               aria-expanded={!collapsed}
-              onClick={onToggleCollapse}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onToggleCollapse();
+              }}
               className="rounded-sm border border-line bg-canvas px-1.5 py-0.5 text-2xs font-medium text-ink-secondary transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
             >
               {collapsed ? MESSAGES.grammar.showSuggestions : MESSAGES.grammar.hideSuggestions}
@@ -84,7 +91,10 @@ export function LintCardList({
           {canUndo && (
             <button
               type="button"
-              onClick={onUndo}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onUndo();
+              }}
               className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink transition hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
             >
               {MESSAGES.grammar.undo}
@@ -93,7 +103,11 @@ export function LintCardList({
           {fixableCount >= 2 && (
             <button
               type="button"
-              onClick={onFixAll}
+              title={MESSAGES.grammar.fixAllTitle}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onFixAll();
+              }}
               className="inline-flex items-center gap-1 rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast transition hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
             >
               <kbd className="font-mono text-3xs opacity-80">F</kbd>
@@ -107,6 +121,13 @@ export function LintCardList({
         <div ref={listRef} className="max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
           {visible.map((lint, idx) => {
             const isHighlighted = highlightedLintId === lint.id;
+            const canAddWord =
+              Boolean(onAddToDictionary) &&
+              lint.category === "spelling" &&
+              !/\s/.test(lint.flagged.trim()) &&
+              lint.flagged.trim().length > 0;
+            const canDisableRule =
+              Boolean(onDisableRule) && Boolean(lint.ruleName) && lint.ruleName !== "SpellCheck";
             const headerContent = (
               <>
                 <div className="flex items-center gap-1.5">
@@ -138,17 +159,50 @@ export function LintCardList({
                   ) : (
                     <div className="min-w-0 space-y-0.5">{headerContent}</div>
                   )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onIgnore(lint.id);
-                      focusNextCard(idx);
-                    }}
-                    className="shrink-0 rounded-sm px-1.5 py-0.5 text-2xs text-ink-muted transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
-                  >
-                    {MESSAGES.grammar.ignore}
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {canAddWord && (
+                      <button
+                        type="button"
+                        title={MESSAGES.grammar.addToDictionaryTitle(lint.flagged.trim())}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (e.detail > 0) e.currentTarget.blur();
+                          onAddToDictionary?.(lint.flagged.trim());
+                          if (e.detail === 0) focusNextCard(idx);
+                        }}
+                        className="rounded-sm px-1.5 py-0.5 text-2xs text-ink-muted transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                      >
+                        {MESSAGES.grammar.addToDictionary}
+                      </button>
+                    )}
+                    {canDisableRule && lint.ruleName && (
+                      <button
+                        type="button"
+                        title={MESSAGES.grammar.hideRuleTitle(lint.ruleName)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (e.detail > 0) e.currentTarget.blur();
+                          onDisableRule?.(lint.ruleName!);
+                          if (e.detail === 0) focusNextCard(idx);
+                        }}
+                        className="rounded-sm px-1.5 py-0.5 text-2xs text-ink-muted transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                      >
+                        {MESSAGES.grammar.hideRule}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (e.detail > 0) e.currentTarget.blur();
+                        onIgnore(lint.id);
+                        if (e.detail === 0) focusNextCard(idx);
+                      }}
+                      className="rounded-sm px-1.5 py-0.5 text-2xs text-ink-muted transition hover:bg-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      {MESSAGES.grammar.ignore}
+                    </button>
+                  </div>
                 </div>
 
                 {lint.suggestions.length > 0 && (
@@ -159,8 +213,9 @@ export function LintCardList({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (e.detail > 0) e.currentTarget.blur();
                           onApply(lint, sug);
-                          focusNextCard(idx);
+                          if (e.detail === 0) focusNextCard(idx);
                         }}
                         className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink transition hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
                       >

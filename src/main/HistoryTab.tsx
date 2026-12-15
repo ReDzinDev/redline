@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { DiffView } from "../components/DiffView";
 import {
   clearHistory,
   copyToClipboard,
   getHistory,
   getUsageSummary,
+  listenHistoryUpdated,
   resetUsage,
   type HistoryEntryDto,
   type UsageSummaryDto,
@@ -12,21 +13,26 @@ import {
 import { MESSAGES } from "../lib/messages";
 import { formatCostUsd, formatSourceAppLabel } from "../lib/popupLogic";
 
+const COPIED_RESET_MS = 2000;
+
 interface HistoryTabProps {
   historyEnabled: boolean;
   historyRecovered?: boolean;
   onHistoryCleared?: () => void;
+  onOpenInWrite?: (text: string) => void;
 }
 
 export function HistoryTab({
   historyEnabled,
   historyRecovered = false,
   onHistoryCleared,
+  onOpenInWrite,
 }: HistoryTabProps) {
   const [entries, setEntries] = useState<HistoryEntryDto[]>([]);
   const [usage, setUsage] = useState<UsageSummaryDto | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   const loadData = useCallback(() => {
     getHistory()
@@ -39,6 +45,21 @@ export function HistoryTab({
 
   useEffect(() => {
     loadData();
+    let unlisten: (() => void) | null = null;
+    listenHistoryUpdated(() => {
+      loadData();
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (unlisten) unlisten();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
   }, [loadData]);
 
   async function handleClear() {
@@ -65,6 +86,13 @@ export function HistoryTab({
     try {
       await copyToClipboard(value);
       setCopiedKey(key);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+        copiedTimerRef.current = null;
+      }, COPIED_RESET_MS);
     } catch {
       // Ignore
     }
@@ -214,6 +242,15 @@ export function HistoryTab({
                           ? MESSAGES.history.copied
                           : MESSAGES.history.copyResult}
                       </button>
+                      {onOpenInWrite && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenInWrite(entry.result)}
+                          className="rounded-sm border border-line-strong bg-canvas px-2.5 py-1 text-xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
+                        >
+                          {MESSAGES.history.openInWrite}
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -228,7 +265,21 @@ export function HistoryTab({
 
 function formatTimestamp(ms: number): string {
   try {
-    return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const dt = new Date(ms);
+    const now = new Date();
+    const isSameDay =
+      dt.getFullYear() === now.getFullYear() &&
+      dt.getMonth() === now.getMonth() &&
+      dt.getDate() === now.getDate();
+    if (isSameDay) {
+      return dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    }
+    return dt.toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
   } catch {
     return "";
   }

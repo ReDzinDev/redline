@@ -39,7 +39,10 @@ export function ActionBar({
               key={item.kind}
               type="button"
               disabled={disabled}
-              onClick={() => onSelectAction(item.kind)}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onSelectAction(item.kind);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium shadow-card transition outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 ${
                 isSelected
                   ? "border-accent bg-accent text-accent-contrast"
@@ -68,7 +71,10 @@ export function ActionBar({
             <button
               key={t.tone}
               type="button"
-              onClick={() => onSelectTone(t.tone)}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onSelectTone(t.tone);
+              }}
               className="inline-flex items-center gap-1 rounded-md border border-line-strong bg-canvas px-2 py-1 text-xs text-ink transition outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
             >
               <kbd className="font-mono text-3xs text-ink-muted">{t.key}</kbd>
@@ -112,7 +118,8 @@ export function ActionBar({
                 <button
                   key={item}
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.detail > 0) e.currentTarget.blur();
                     onCustomInputChange(item);
                     onRunCustom(item);
                   }}

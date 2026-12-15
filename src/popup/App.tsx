@@ -21,18 +21,23 @@ import {
 } from "../lib/grammarLogic";
 import {
   acceptPopupResult,
+  addDictionaryWord,
   cancelRewrite,
   copyToClipboard,
   dismissPopup,
+  getSettings,
   isApiError,
   lintText,
   listenPopupSession,
+  listenThemeChanged,
   minimizePopup,
   openInEditor,
   openSettings,
   resizePopup,
   rewriteText,
+  setPopupHasProgress,
   startPopupDrag,
+  toggleLintRule,
   type AcceptHistoryMetaDto,
   type ActionKind,
   type ActionRequestDto,
@@ -45,6 +50,9 @@ import {
   resolveEnterAction,
   shouldIgnoreGlobalEnter,
 } from "../lib/popupLogic";
+import { applyTheme } from "../lib/theme";
+
+const COPIED_RESET_MS = 2000;
 
 const INITIAL_RESULT: ResultState = {
   status: "idle",
@@ -80,8 +88,10 @@ export function PopupApp() {
   const [subMode, setSubMode] = useState<"none" | "tone" | "custom">("none");
   const [customInput, setCustomInput] = useState("");
   const [activeAction, setActiveAction] = useState<ActionRequestDto | null>(null);
+  const [lastRewriteInput, setLastRewriteInput] = useState("");
   const [result, setResult] = useState<ResultState>(INITIAL_RESULT);
   const [showDiff, setShowDiff] = useState(false);
+  const [editingResult, setEditingResult] = useState(false);
   const [copied, setCopied] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const [fallbackNotice, setFallbackNotice] = useState<{
@@ -102,6 +112,28 @@ export function PopupApp() {
   const aiRequestIdRef = useRef(0);
   const lintRequestIdRef = useRef(0);
   const expandedRef = useRef(false);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  // Sync theme on mount and whenever Settings changes it.
+  useEffect(() => {
+    getSettings()
+      .then((s) => applyTheme(s.theme))
+      .catch(() => {});
+
+    let unlistenTheme: (() => void) | null = null;
+    listenThemeChanged((theme) => applyTheme(theme))
+      .then((fn) => {
+        unlistenTheme = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (unlistenTheme) unlistenTheme();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   const runLint = useCallback((targetText: string) => {
     const reqId = ++lintRequestIdRef.current;
@@ -123,8 +155,10 @@ export function PopupApp() {
     aiRequestIdRef.current += 1;
     cancelRewrite().catch(() => {});
     setActiveAction(null);
+    setLastRewriteInput("");
     setResult(INITIAL_RESULT);
     setShowDiff(false);
+    setEditingResult(false);
     setCopied(false);
     setLiveAnnouncement("");
   }, []);
@@ -133,8 +167,10 @@ export function PopupApp() {
     const nextRequestId = ++aiRequestIdRef.current;
     const actionLabel = labelForAction(req);
     setActiveAction(req);
+    setLastRewriteInput(currentText);
     setSubMode("none");
     setShowDiff(false);
+    setEditingResult(false);
     setCopied(false);
     setLiveAnnouncement("");
     setLintsExpandedDuringResult(false);
@@ -203,11 +239,13 @@ export function PopupApp() {
       lintRequestIdRef.current += 1;
       setCopied(false);
       setShowDiff(false);
+      setEditingResult(false);
       setFallbackNotice(null);
       setLiveAnnouncement("");
       setSubMode("none");
       setCustomInput("");
       setActiveAction(null);
+      setLastRewriteInput("");
       setResult(INITIAL_RESULT);
       setLints([]);
       setLintEnglish(true);
@@ -270,6 +308,16 @@ export function PopupApp() {
     resizePopup(shouldExpand).catch(() => {});
   }, [shouldExpand]);
 
+  const harperFixesApplied = text !== initialText;
+  const hasProgress =
+    phase === "ready" &&
+    !fallbackNotice &&
+    (harperFixesApplied || result.status !== "idle" || subMode !== "none" || editingResult);
+
+  useEffect(() => {
+    setPopupHasProgress(hasProgress).catch(() => {});
+  }, [hasProgress]);
+
   const handleApplyLint = useCallback(
     (lint: LintDto, suggestion: SuggestionDto) => {
       const nextText = applySingleFix(text, lint, suggestion);
@@ -314,6 +362,28 @@ export function PopupApp() {
     });
   }, []);
 
+  const handleAddToDictionary = useCallback(
+    (word: string) => {
+      addDictionaryWord(word)
+        .then(() => {
+          runLint(text);
+        })
+        .catch(() => {});
+    },
+    [runLint, text],
+  );
+
+  const handleDisableRule = useCallback(
+    (ruleName: string) => {
+      toggleLintRule(ruleName, false)
+        .then(() => {
+          runLint(text);
+        })
+        .catch(() => {});
+    },
+    [runLint, text],
+  );
+
   const handleSelectAction = useCallback(
     (kind: ActionKind) => {
       if (phase !== "ready") return;
@@ -352,6 +422,27 @@ export function PopupApp() {
     [phase, runAction, text],
   );
 
+  const handleRefine = useCallback(
+    (req: ActionRequestDto) => {
+      if (phase !== "ready" || result.status !== "complete" || result.text.trim().length === 0) {
+        return;
+      }
+      runAction(result.text, req);
+    },
+    [phase, result.status, result.text, runAction],
+  );
+
+  const handleEditResultText = useCallback(
+    (next: string) => {
+      setResult((prev) => ({
+        ...prev,
+        text: next,
+        unchanged: next === initialText,
+      }));
+    },
+    [initialText],
+  );
+
   const handleAcceptText = useCallback(
     async (textToPaste: string, historyMeta: AcceptHistoryMetaDto) => {
       try {
@@ -371,12 +462,17 @@ export function PopupApp() {
     try {
       await copyToClipboard(value);
       setCopied(true);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copiedTimerRef.current = null;
+      }, COPIED_RESET_MS);
     } catch {
       // Ignore copy failure.
     }
   }, []);
-
-  const harperFixesApplied = text !== initialText;
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -386,8 +482,16 @@ export function PopupApp() {
 
       if (e.key === "Escape") {
         e.preventDefault();
+        if (editingResult) {
+          setEditingResult(false);
+          return;
+        }
         if (subMode !== "none") {
           setSubMode("none");
+          return;
+        }
+        if (result.status === "streaming") {
+          clearAiResult();
           return;
         }
         cancelRewrite().catch(() => {});
@@ -397,7 +501,13 @@ export function PopupApp() {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "e") {
         e.preventDefault();
-        openInEditor(phase === "ready" ? text : undefined).catch(() => {});
+        const editorText =
+          phase === "ready"
+            ? result.status === "complete" && !result.unchanged && result.text.length > 0
+              ? result.text
+              : text
+            : undefined;
+        openInEditor(editorText).catch(() => {});
         return;
       }
 
@@ -480,6 +590,8 @@ export function PopupApp() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    clearAiResult,
+    editingResult,
     fixableCount,
     handleAcceptText,
     handleFixAll,
@@ -663,6 +775,8 @@ export function PopupApp() {
             }
             onApply={handleApplyLint}
             onIgnore={handleIgnoreLint}
+            onAddToDictionary={handleAddToDictionary}
+            onDisableRule={handleDisableRule}
             onFixAll={handleFixAll}
             onUndo={handleUndo}
           />
@@ -680,12 +794,20 @@ export function PopupApp() {
 
           <ResultPanel
             result={result}
-            originalText={text}
+            originalText={initialText}
             showDiff={showDiff}
             copied={copied}
+            editing={editingResult}
             onToggleDiff={() => setShowDiff((prev) => !prev)}
+            onToggleEdit={() => {
+              setShowDiff(false);
+              setEditingResult((prev) => !prev);
+            }}
+            onEditResultText={handleEditResultText}
+            onStop={clearAiResult}
+            onRefine={handleRefine}
             onRetry={() => {
-              if (activeAction) runAction(text, activeAction);
+              if (activeAction) runAction(lastRewriteInput || text, activeAction);
             }}
             onCopy={(val) => {
               void handleCopy(val);

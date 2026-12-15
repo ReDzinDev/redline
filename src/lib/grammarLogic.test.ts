@@ -74,6 +74,37 @@ describe("applyAllFixes (reverse span ordering & ignore support)", () => {
     expect(res.appliedCount).toBe(2);
     expect(res.text).toBe("The quik fox jumped.");
   });
+
+  it("skips style suggestions in Fix all and fixableCount while applying spelling and grammar", () => {
+    const text = "Teh very good idea.";
+    const lints: LintDto[] = [
+      makeLint({
+        id: "spell",
+        start: 0,
+        end: 3,
+        flagged: "Teh",
+        category: "spelling",
+        suggestions: [{ label: "The", replacement: "The" }],
+      }),
+      makeLint({
+        id: "style",
+        start: 4,
+        end: 13,
+        flagged: "very good",
+        category: "style",
+        kind: "Style",
+        suggestions: [{ label: "great", replacement: "great" }],
+      }),
+    ];
+
+    const sliced = sliceVisibleCards(lints, new Set());
+    expect(sliced.visible).toHaveLength(2);
+    expect(sliced.fixableCount).toBe(1);
+
+    const res = applyAllFixes(text, lints, new Set());
+    expect(res.appliedCount).toBe(1);
+    expect(res.text).toBe("The very good idea.");
+  });
 });
 
 describe("undo stack, stale lint responses, card cap, and segmentation", () => {

@@ -1,5 +1,5 @@
 /**
- * Pure grammar-fix logic (Apply guard, Fix all reverse order, Undo stack,
+ * Pure grammar-fix logic (Apply guard, safe Fix all reverse order, Undo stack,
  * stale response filtering, underline segmentation). Tested with Vitest.
  */
 export type LintCategory = "spelling" | "grammar" | "style";
@@ -16,6 +16,7 @@ export interface LintDto {
   flagged: string;
   category: LintCategory;
   kind: string;
+  ruleName?: string | null;
   message: string;
   suggestions: SuggestionDto[];
 }
@@ -30,6 +31,16 @@ export const MAX_VISIBLE_LINT_CARDS = 20;
 
 export function isLatestLintResponse(responseRequestId: number, latestRequestId: number): boolean {
   return responseRequestId === latestRequestId;
+}
+
+/**
+ * Safe Fix-all predicate: only mechanical spelling and grammar fixes are auto-applied.
+ * Style suggestions remain individually clickable so Fix all never rewrites voice unexpectedly.
+ */
+export function isAutoFixableLint(lint: LintDto): boolean {
+  return (
+    (lint.category === "spelling" || lint.category === "grammar") && lint.suggestions.length > 0
+  );
 }
 
 /**
@@ -51,8 +62,9 @@ export function applySingleFix(
 }
 
 /**
- * Applies the first suggestion of every visible, non-ignored lint that has one,
+ * Applies the first suggestion of every visible, non-ignored spelling/grammar lint that has one,
  * ordered from the last span to the first so earlier UTF-16 offsets stay valid.
+ * Never auto-applies `"style"` suggestions.
  */
 export function applyAllFixes(
   text: string,
@@ -60,7 +72,7 @@ export function applyAllFixes(
   ignoredIds: ReadonlySet<string>,
 ): { text: string; appliedCount: number } {
   const candidates = lints
-    .filter((lint) => !ignoredIds.has(lint.id) && lint.suggestions.length > 0)
+    .filter((lint) => !ignoredIds.has(lint.id) && isAutoFixableLint(lint))
     .sort((a, b) => b.start - a.start);
 
   let current = text;
@@ -100,7 +112,7 @@ export function sliceVisibleCards(
   limit = MAX_VISIBLE_LINT_CARDS,
 ): { visible: LintDto[]; overflowCount: number; fixableCount: number } {
   const active = lints.filter((l) => !ignoredIds.has(l.id));
-  const fixableCount = active.filter((l) => l.suggestions.length > 0).length;
+  const fixableCount = active.filter(isAutoFixableLint).length;
   const visible = active.slice(0, limit);
   const overflowCount = Math.max(0, active.length - limit);
   return { visible, overflowCount, fixableCount };
