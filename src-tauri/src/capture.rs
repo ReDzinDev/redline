@@ -480,7 +480,19 @@ fn run_paste(
         .map_err(map_clip_err)?
     {
         clipboard::DelayedPasteOutcome::Pasted { rendered } => {
-            Ok(PasteOutcome::Pasted { rendered })
+            if rendered {
+                Ok(PasteOutcome::Pasted { rendered: true })
+            } else {
+                // The target never pulled the delayed text within the deadline (Ctrl+V may have
+                // been ignored). Do not report a silent success: copy the result so the user can
+                // paste it manually and get the normal fallback notice.
+                log::warn!(
+                    "target did not request pasted text before timeout pid={}; copying result as fallback",
+                    target.pid
+                );
+                clipboard::write_plain_unicode_text(text).map_err(map_clip_err)?;
+                Ok(PasteOutcome::CopiedFallback)
+            }
         }
         clipboard::DelayedPasteOutcome::Cancelled => {
             Err(CaptureError::Failed("paste cancelled".to_string()))

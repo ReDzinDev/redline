@@ -10,6 +10,12 @@ use windows::core::Interface;
 const MAX_UIA_RANGES: i32 = 64;
 const UIA_TIMEOUT_MS: u32 = 1500;
 
+/// Multi-range UIA selections above this cap are rejected (falling back to clipboard capture)
+/// rather than concatenating a truncated prefix over the user's full selection.
+fn selection_range_count_within_limit(count: i32) -> bool {
+    (1..=MAX_UIA_RANGES).contains(&count)
+}
+
 /// Initializes MTA COM on the current platform worker thread.
 /// Safe to call even if COM was already initialized on this thread.
 pub fn init_mta_com() {
@@ -82,15 +88,18 @@ impl UiaReader {
                 .ok()?;
 
             let count = ranges.Length().ok()?;
-            if count <= 0 {
+            if !selection_range_count_within_limit(count) {
+                if count > MAX_UIA_RANGES {
+                    log::debug!(
+                        "UIA selection has {count} ranges (limit {MAX_UIA_RANGES}); falling back to clipboard"
+                    );
+                }
                 return None;
             }
-
-            let bounded_count = count.min(MAX_UIA_RANGES);
             let mut collected = String::new();
             let mut collected_chars: usize = 0;
 
-            for i in 0..bounded_count {
+            for i in 0..count {
                 let remaining = cap.saturating_sub(collected_chars);
                 if remaining == 0 {
                     break;
@@ -111,5 +120,19 @@ impl UiaReader {
                 Some(collected)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_and_more_than_max_uia_selection_ranges() {
+        assert!(!selection_range_count_within_limit(0));
+        assert!(!selection_range_count_within_limit(-1));
+        assert!(selection_range_count_within_limit(1));
+        assert!(selection_range_count_within_limit(MAX_UIA_RANGES));
+        assert!(!selection_range_count_within_limit(MAX_UIA_RANGES + 1));
     }
 }

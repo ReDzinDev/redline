@@ -33,6 +33,7 @@ import { formatSourceAppLabel, isEditableTarget } from "../lib/popupLogic";
 const EDITOR_MAX_CHARS = 40_000;
 const LINT_DEBOUNCE_MS = 300;
 const COPIED_RESET_MS = 2000;
+const NO_LINTS: LintDto[] = [];
 
 const INITIAL_RESULT: ResultState = {
   status: "idle",
@@ -84,8 +85,12 @@ export function WriteTab({
   onOpenSettings,
 }: WriteTabProps) {
   const [lintLoading, setLintLoading] = useState(false);
-  const [lintEnglish, setLintEnglish] = useState(true);
-  const [lints, setLints] = useState<LintDto[]>([]);
+  const [lintState, setLintState] = useState<{
+    text: string;
+    english: boolean;
+    lints: LintDto[];
+  } | null>(null);
+  const [lintFailedText, setLintFailedText] = useState<string | null>(null);
   const [ignoredIds, setIgnoredIds] = useState<Set<string>>(() => new Set());
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [subMode, setSubMode] = useState<"none" | "tone" | "custom">("none");
@@ -115,32 +120,38 @@ export function WriteTab({
   }, []);
 
   const triggerLintNow = useCallback((targetText: string) => {
-    if (targetText.trim().length === 0) {
+    if (targetText.trim().length === 0 || targetText.length > EDITOR_MAX_CHARS) {
       lintReqIdRef.current += 1;
-      setLints([]);
-      setLintEnglish(true);
+      setLintState(null);
+      setLintFailedText(null);
       setLintLoading(false);
       return;
     }
     const reqId = ++lintReqIdRef.current;
     setLintLoading(true);
+    setLintFailedText(null);
     lintText(targetText, reqId)
       .then((res) => {
         if (!isLatestLintResponse(res.requestId, lintReqIdRef.current)) return;
-        setLintEnglish(res.english);
-        setLints(res.lints);
+        // Tag the result with the exact text it belongs to so any later edit prevents stale
+        // lints from being shown or applied.
+        setLintState({ text: targetText, english: res.english, lints: res.lints });
         setLintLoading(false);
       })
       .catch(() => {
         if (reqId !== lintReqIdRef.current) return;
+        // Never leave suggestions from an earlier text on screen after a failed request.
+        setLintState(null);
+        setLintFailedText(targetText);
         setLintLoading(false);
       });
   }, []);
 
-  // Debounced 300ms Harper linting with stale-response drop.
+  // Debounced 300ms Harper linting with stale-response drop. Empty or over-limit text cancels
+  // pending linting; the derived values below hide any previous lints for other text immediately.
   useEffect(() => {
     const trimmed = text.trim();
-    if (!trimmed) {
+    if (!trimmed || text.length > EDITOR_MAX_CHARS) {
       lintReqIdRef.current += 1;
       return;
     }
@@ -177,9 +188,12 @@ export function WriteTab({
   }, [clearAiResult, draftRevision]);
 
   const hasText = text.trim().length > 0;
-  const effectiveLints = hasText ? lints : [];
-  const effectiveEnglish = hasText ? lintEnglish : true;
-  const effectiveLoading = hasText ? lintLoading : false;
+  const overLimit = text.length > EDITOR_MAX_CHARS;
+  const lintMatchesText = lintState !== null && lintState.text === text && !overLimit;
+  const effectiveLints = hasText && lintMatchesText ? lintState.lints : NO_LINTS;
+  const effectiveEnglish = hasText && lintMatchesText ? lintState.english : true;
+  const effectiveLoading = hasText && !overLimit && lintLoading;
+  const lintFailedForCurrentText = hasText && !overLimit && lintFailedText === text;
   const { visible: visibleLints, fixableCount } = sliceVisibleCards(effectiveLints, ignoredIds);
 
   const runAction = useCallback((currentText: string, req: ActionRequestDto) => {
@@ -294,12 +308,12 @@ export function WriteTab({
   );
 
   const handleFixAll = useCallback(() => {
-    const { text: nextText, appliedCount } = applyAllFixes(text, lints, ignoredIds);
+    const { text: nextText, appliedCount } = applyAllFixes(text, effectiveLints, ignoredIds);
     if (appliedCount === 0 || nextText === text) return;
     setUndoStack((prev) => pushUndo(prev, text));
     onTextChange(nextText);
     if (result.status !== "idle") clearAiResult();
-  }, [clearAiResult, ignoredIds, lints, onTextChange, result.status, text]);
+  }, [clearAiResult, effectiveLints, ignoredIds, onTextChange, result.status, text]);
 
   const handleUndo = useCallback(() => {
     const { previousText, nextStack } = popUndo(undoStack);
@@ -430,12 +444,16 @@ export function WriteTab({
     subMode,
   ]);
 
-  const overLimit = text.length > EDITOR_MAX_CHARS;
   const appLabel = sourceApp ? formatSourceAppLabel(sourceApp) : "";
   const wordCount = countWords(text);
   // LintCardList already displays `No grammar issues` whenever `canUndo` is true and there are no visible lints.
   const showEmptyGrammarBanner =
-    !effectiveLoading && effectiveEnglish && visibleLints.length === 0 && undoStack.length === 0;
+    hasText &&
+    !effectiveLoading &&
+    !lintFailedForCurrentText &&
+    effectiveEnglish &&
+    visibleLints.length === 0 &&
+    undoStack.length === 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -467,6 +485,7 @@ export function WriteTab({
 
           <textarea
             ref={textareaRef}
+            aria-label={MESSAGES.a11y.writeEditor}
             value={text}
             onChange={(e) => onTextChange(e.target.value)}
             placeholder={MESSAGES.write.placeholder}
@@ -501,6 +520,11 @@ export function WriteTab({
             onUndo={handleUndo}
             onSelectCard={handleSelectCard}
           />
+          {lintFailedForCurrentText && !effectiveLoading && (
+            <p role="status" className="text-xs text-ink-muted">
+              {MESSAGES.grammar.checkFailed}
+            </p>
+          )}
           {showEmptyGrammarBanner && (
             <p className="text-xs text-ink-muted">{MESSAGES.grammar.noIssues}</p>
           )}

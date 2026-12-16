@@ -568,4 +568,18 @@ mod tests {
         assert!(validate_hotkey_shortcut("Enter").is_err());
         assert!(validate_hotkey_shortcut("Ctrl+NotARealKeyName").is_err());
     }
+
+    #[test]
+    fn updater_config_requires_signed_version_and_parses_in_plugin_schema() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("valid tauri.conf.json");
+        let updater = conf
+            .pointer("/plugins/updater")
+            .expect("plugins.updater config present");
+        let parsed: tauri_plugin_updater::Config =
+            serde_json::from_value(updater.clone()).expect("updater config matches plugin schema");
+        assert!(parsed.require_signed_version);
+        assert!(!parsed.pubkey.is_empty());
+        assert!(!parsed.endpoints.is_empty());
+    }
 }

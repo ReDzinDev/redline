@@ -101,6 +101,8 @@ export const MESSAGES = {
     chooseTone: "Choose tone",
     refineResult: "Refine AI result",
     editResult: "Edit AI result",
+    writeEditor: "Write editor",
+    customInstruction: "Custom instruction",
     selectIssue: (category: string, flagged: string) =>
       `Highlight ${category} suggestion for "${flagged}"`,
   },
@@ -149,6 +151,7 @@ export const MESSAGES = {
   grammar: {
     sectionLabel: "Grammar suggestions",
     checking: "Checking…",
+    checkFailed: "Couldn't check grammar right now.",
     englishOnly: "Grammar check: English only",
     fixAll: "Fix all",
     fixAllTitle: "Apply all spelling and grammar fixes (skips style suggestions)",
@@ -248,7 +251,7 @@ export const MESSAGES = {
     resultTab: "Result",
     diffTab: "Diff",
     copiedFallbackNotice:
-      "Couldn't refocus the original app — copied to your clipboard instead (press Ctrl+V).",
+      "Couldn't paste into the original app — copied to your clipboard instead (press Ctrl+V).",
     noChanges: "No changes",
     resultReadyAnnouncement: "Result ready",
     streamingLabel: "Streaming…",

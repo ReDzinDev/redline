@@ -13,6 +13,7 @@ import {
   type AppStatusDto,
   type MainTab,
   type ModelOptionDto,
+  type PendingEditorDraft,
   type ProviderKind,
   type SettingsDto,
 } from "../lib/ipc";
@@ -80,6 +81,15 @@ export function MainApp() {
 
   useEffect(() => {
     let active = true;
+    const applyDraft = (draft: PendingEditorDraft | null) => {
+      if (!active || !draft) return;
+      setEditorText(draft.text);
+      persistDraft(draft.text);
+      setEditorSourceApp(draft.sourceApp);
+      setDraftRevision((r) => r + 1);
+      navigateTab("write");
+    };
+
     Promise.all([getAppStatus(), getSettings(), takeEditorDraft(), takePendingMainTab()])
       .then(async ([loadedStatus, loadedSettings, draft, pendingTab]) => {
         if (!active) return;
@@ -91,11 +101,7 @@ export function MainApp() {
         setModels(loadedModels);
 
         if (draft) {
-          setEditorText(draft.text);
-          persistDraft(draft.text);
-          setEditorSourceApp(draft.sourceApp);
-          setDraftRevision((r) => r + 1);
-          setActiveTab("write");
+          applyDraft(draft);
         } else if (loadedStatus.hotkeyConflict) {
           setActiveTab("settings");
         } else if (pendingTab) {
@@ -118,14 +124,18 @@ export function MainApp() {
       .catch(() => {});
 
     listenEditorLoadDraft((draft) => {
-      setEditorText(draft.text);
-      persistDraft(draft.text);
-      setEditorSourceApp(draft.sourceApp);
-      setDraftRevision((r) => r + 1);
-      navigateTab("write");
+      applyDraft(draft);
+      // The Rust side always stashes a copy too; consume it now that the live event was applied
+      // so the same draft is not replayed on a later cold open.
+      takeEditorDraft().catch(() => {});
     })
       .then((fn) => {
         unlistenDraft = fn;
+        // Close the startup race: if a draft was stashed after the initial takeEditorDraft()
+        // but before this listener registered, take it now.
+        takeEditorDraft()
+          .then(applyDraft)
+          .catch(() => {});
       })
       .catch(() => {});
 
@@ -160,7 +170,7 @@ export function MainApp() {
     return <main className="h-full bg-canvas p-6 text-sm text-ink-muted" />;
   }
 
-  if (!status.welcomeCompleted && !status.hotkeyConflict) {
+  if (!status.welcomeCompleted && !status.hotkeyConflict && activeTab === "write") {
     return (
       <WelcomeView
         status={status}

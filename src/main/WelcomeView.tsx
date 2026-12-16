@@ -72,7 +72,7 @@ export function WelcomeView({ status, onComplete }: WelcomeViewProps) {
     try {
       const pendingKey = keyInput.trim();
       let finalHasKey = hasKey;
-      if (pendingKey.length > 0 && !hasKey) {
+      if (pendingKey.length > 0) {
         await saveApiKey(pendingKey);
         setHasKey(true);
         setKeyInput("");

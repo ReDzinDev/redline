@@ -116,6 +116,98 @@ describe("WriteTab component", () => {
     });
   });
 
+  it("labels the editor and clears stale lints when text is emptied or exceeds the editor limit", async () => {
+    const tehLint = {
+      id: "l1",
+      start: 0,
+      end: 3,
+      flagged: "Teh",
+      category: "spelling" as const,
+      kind: "Spelling",
+      ruleName: "SpellCheck",
+      message: "Typo",
+      suggestions: [{ label: "The", replacement: "The" }],
+    };
+    mocks.lintText.mockImplementation((_text: string, reqId: number) =>
+      Promise.resolve({ requestId: reqId, english: true, lints: [tehLint] }),
+    );
+
+    const renderTab = (text: string) => (
+      <WriteTab
+        text={text}
+        sourceApp={null}
+        draftRevision={1}
+        recentCustom={[]}
+        onTextChange={() => {}}
+        onRecentCustomChange={() => {}}
+        onOpenSettings={() => {}}
+      />
+    );
+    const { rerender } = render(renderTab("Teh cat."));
+    expect(screen.getByLabelText("Write editor")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "The" });
+
+    // Emptying the editor hides the stale suggestion immediately.
+    rerender(renderTab(""));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "The" })).not.toBeInTheDocument(),
+    );
+
+    // Over-limit text clears stale suggestions and does not fire lint_text (which would reject).
+    rerender(renderTab("Teh cat."));
+    await screen.findByRole("button", { name: "The" });
+    const callsBeforeOverLimit = mocks.lintText.mock.calls.length;
+    rerender(renderTab("a".repeat(40_001)));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "The" })).not.toBeInTheDocument(),
+    );
+    expect(mocks.lintText.mock.calls.length).toBe(callsBeforeOverLimit);
+    expect(screen.getByRole("alert")).toHaveTextContent(/40,000/);
+  });
+
+  it("clears stale lints and reports the failure when a lint request rejects", async () => {
+    let failNext = false;
+    mocks.lintText.mockImplementation((_text: string, reqId: number) => {
+      if (failNext) return Promise.reject(new Error("lint failed"));
+      return Promise.resolve({
+        requestId: reqId,
+        english: true,
+        lints: [
+          {
+            id: "l1",
+            start: 0,
+            end: 3,
+            flagged: "Teh",
+            category: "spelling",
+            kind: "Spelling",
+            ruleName: "SpellCheck",
+            message: "Typo",
+            suggestions: [{ label: "The", replacement: "The" }],
+          },
+        ],
+      });
+    });
+
+    const props = {
+      sourceApp: null,
+      draftRevision: 1,
+      recentCustom: [],
+      onTextChange: () => {},
+      onRecentCustomChange: () => {},
+      onOpenSettings: () => {},
+    };
+    const { rerender } = render(<WriteTab text="Teh cat." {...props} />);
+    await screen.findByRole("button", { name: "The" });
+
+    failNext = true;
+    rerender(<WriteTab text="Teh cat!" {...props} />);
+    await waitFor(
+      () => expect(screen.getByText("Couldn't check grammar right now.")).toBeInTheDocument(),
+      { timeout: 1500 },
+    );
+    expect(screen.queryByRole("button", { name: "The" })).not.toBeInTheDocument();
+  });
+
   it("cancels an in-flight rewrite when unmounted (for example when switching tabs away)", async () => {
     const { unmount } = render(
       <WriteTab

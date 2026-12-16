@@ -314,9 +314,17 @@ impl ClipboardSnapshot {
         res
     }
 
-    /// Prevents `Drop` from overwriting the clipboard (used if another app took ownership).
+    /// Prevents `Drop` from overwriting the clipboard (used if another app took ownership or if
+    /// fallible setup has not modified the clipboard yet).
     pub fn disarm(&mut self) {
         self.restored_or_disarmed = true;
+    }
+
+    /// Re-enables automatic `Drop` restore after the clipboard has actually been emptied/owned.
+    /// Call only after `EmptyClipboard` succeeded, so any later setup error or unwind restores the
+    /// snapshot; errors before that point leave `Drop` disarmed and cannot clobber a newer copy.
+    pub fn arm(&mut self) {
+        self.restored_or_disarmed = false;
     }
 
     fn restore_inner(&self) -> Result<(), ClipboardError> {
@@ -582,9 +590,10 @@ pub fn paste_with_delayed_rendering(
     // Drop order is LIFO: `msg_window` drops first (detaching GWLP_USERDATA & destroying HWND),
     // then `state`, then `snapshot` (calling EmptyClipboard safely with no live paste_wndproc).
     let mut snapshot = ClipboardSnapshot::capture()?;
+    // Until EmptyClipboard actually runs below, fallible setup errors must not restore (and thus
+    // clobber) whatever the clipboard currently holds. Re-arm immediately after we take ownership.
+    snapshot.disarm();
     if cancelled.load(Ordering::SeqCst) {
-        // Snapshot has not modified the clipboard yet; disarm so newer user copies are not clobbered.
-        snapshot.disarm();
         return Ok(DelayedPasteOutcome::Cancelled);
     }
     let hinstance = ensure_paste_window_class()?;
@@ -603,6 +612,9 @@ pub fn paste_with_delayed_rendering(
     {
         let _guard = open_clipboard_with_retry(Some(msg_hwnd))?;
         unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Os(e.to_string()))?;
+        // The previous clipboard contents are gone now, so from here on any error/unwind must
+        // restore the snapshot via Drop.
+        snapshot.arm();
         // NULL handle registers delayed rendering; Windows returns NULL even on success,
         // so clear last error first and treat ERROR_SUCCESS (S_OK) as success.
         unsafe { SetLastError(ERROR_SUCCESS) };
@@ -707,6 +719,19 @@ pub fn paste_with_delayed_rendering(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_arm_and_disarm_control_drop_restore() {
+        // Starts disarmed so Drop during unwinding cannot touch the real system clipboard.
+        let mut snapshot = ClipboardSnapshot {
+            formats: Vec::new(),
+            restored_or_disarmed: true,
+        };
+        snapshot.arm();
+        assert!(!snapshot.restored_or_disarmed);
+        snapshot.disarm();
+        assert!(snapshot.restored_or_disarmed);
+    }
 
     #[test]
     fn keeps_standard_text_image_and_file_formats() {

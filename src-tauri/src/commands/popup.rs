@@ -37,6 +37,19 @@ fn claim_capture(
     }
 }
 
+/// Always stores a draft for the main window, even when the window already exists: the renderer
+/// may not have registered its `editor:load-draft` listener yet, in which case it picks the draft
+/// up via `take_editor_draft` once ready. The frontend consumes the stash after handling the
+/// live event so the same draft is not replayed on a later cold open.
+fn stash_editor_draft(
+    slot: &std::sync::Mutex<Option<PendingEditorDraft>>,
+    draft: &PendingEditorDraft,
+) {
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(draft.clone());
+}
+
 /// Rejects results that would paste nothing (for example an AI result edited down to blank).
 fn validate_accept_text(text: &str) -> Result<(), ApiErrorDto> {
     if text.trim().is_empty() {
@@ -361,11 +374,8 @@ pub async fn open_in_editor(
     };
 
     let main_already_open = app.get_webview_window(WINDOW_MAIN).is_some();
-    if !main_already_open {
-        *state
-            .pending_editor_draft
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = draft.clone();
+    if let Some(payload) = draft.as_ref() {
+        stash_editor_draft(&state.pending_editor_draft, payload);
     }
 
     windows_mgr::open_main_on_tab(&app, "write")
@@ -475,6 +485,34 @@ mod tests {
 
         // Once claimed, a repeated accept for the same session cannot claim it again.
         assert!(claim_capture(&active, 7).is_none());
+    }
+
+    #[test]
+    fn editor_draft_is_always_stashed_and_overwrites_previous_pending_draft() {
+        let slot = std::sync::Mutex::new(None);
+        let first = PendingEditorDraft {
+            text: "first draft".to_string(),
+            source_app: Some("notepad.exe".to_string()),
+        };
+        let second = PendingEditorDraft {
+            text: "second draft".to_string(),
+            source_app: Some("chrome.exe".to_string()),
+        };
+        stash_editor_draft(&slot, &first);
+        assert_eq!(
+            slot.lock().expect("slot").as_ref().map(|d| d.text.as_str()),
+            Some("first draft")
+        );
+        stash_editor_draft(&slot, &second);
+        let stashed = slot.lock().expect("slot");
+        assert_eq!(
+            stashed.as_ref().map(|d| d.text.as_str()),
+            Some("second draft")
+        );
+        assert_eq!(
+            stashed.as_ref().and_then(|d| d.source_app.as_deref()),
+            Some("chrome.exe")
+        );
     }
 
     #[test]

@@ -169,6 +169,19 @@ describe("PopupApp integration", () => {
     );
   });
 
+  it("exposes selected-state aria-pressed on actions and labels the custom instruction input", async () => {
+    render(<PopupApp />);
+    emitReady("Draft sentence.");
+
+    const improveBtn = screen.getByRole("button", { name: /Improve/i });
+    expect(improveBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(improveBtn, { detail: 1 });
+    expect(improveBtn).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.keyDown(window, { key: "6" });
+    expect(screen.getByLabelText("Custom instruction")).toBeInTheDocument();
+  });
+
   it("stops an active stream on first Escape and only dismisses on second Escape", async () => {
     render(<PopupApp />);
     emitReady("Draft sentence.");

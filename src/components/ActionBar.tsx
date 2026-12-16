@@ -39,6 +39,7 @@ export function ActionBar({
               key={item.kind}
               type="button"
               disabled={disabled}
+              aria-pressed={isSelected}
               onClick={(e) => {
                 if (e.detail > 0) e.currentTarget.blur();
                 onSelectAction(item.kind);
@@ -98,6 +99,7 @@ export function ActionBar({
             <input
               type="text"
               autoFocus
+              aria-label={MESSAGES.a11y.customInstruction}
               value={customInput}
               onChange={(e) => onCustomInputChange(e.target.value)}
               placeholder={MESSAGES.popup.customPlaceholder}

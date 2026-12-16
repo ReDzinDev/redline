@@ -10,9 +10,10 @@ const MAX_MODEL_ID_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SseFeedStatus {
-    /// True if at least one meaningful `data:` event (content, finish_reason, usage, or `[DONE]`)
-    /// was processed in this chunk (excludes `:` keep-alives, `ping`, and empty `data: {}` frames).
-    pub saw_data: bool,
+    /// True if any SSE frame or keep-alive was observed in this chunk (a comment line, a parsed
+    /// `data:` JSON frame including reasoning-only/empty deltas, or `[DONE]`/`message_stop`).
+    /// Used to reset the idle timeout even when no user-visible content arrived.
+    pub saw_frame: bool,
     /// True once end-of-stream (`data: [DONE]` or Anthropic `message_stop`) has been observed.
     pub done: bool,
 }
@@ -161,7 +162,13 @@ impl SseParser {
         status: &mut SseFeedStatus,
         on_delta: &mut impl FnMut(&str),
     ) -> Result<(), AiError> {
-        if line.is_empty() || line.starts_with(':') {
+        if line.is_empty() {
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            // SSE comment / keep-alive (e.g. `: OPENROUTER PROCESSING`): no payload, but proof
+            // that the provider connection is alive.
+            status.saw_frame = true;
             return Ok(());
         }
 
@@ -170,12 +177,13 @@ impl SseParser {
         };
         let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
         if payload.is_empty() {
+            status.saw_frame = true;
             return Ok(());
         }
 
         if payload == "[DONE]" {
             self.saw_done = true;
-            status.saw_data = true;
+            status.saw_frame = true;
             status.done = true;
             return Ok(());
         }
@@ -191,9 +199,10 @@ impl SseParser {
                 message: Some("Malformed response from provider".to_string()),
             }
         })?;
+        // Any parsed frame is network/model activity, even reasoning-only or empty deltas.
+        status.saw_frame = true;
 
         if let Some(err) = parsed.error {
-            status.saw_data = true;
             return Err(AiError::MidStream {
                 message: err.message.as_deref().map(sanitize_provider_message),
             });
@@ -209,13 +218,11 @@ impl SseParser {
         if let Some(usage) = parsed.usage {
             if let Some(cost) = usage.cost {
                 self.cost_usd = Some(cost);
-                status.saw_data = true;
             }
             if let Some(details) = usage.completion_tokens_details
                 && let Some(rt) = details.reasoning_tokens
             {
                 self.reasoning_tokens = Some(rt);
-                status.saw_data = true;
             }
         }
 
@@ -224,7 +231,6 @@ impl SseParser {
                 && !reason.is_empty()
             {
                 self.finish_reason = Some(sanitize_log_value(&reason, 64));
-                status.saw_data = true;
             }
             if let Some(delta) = choice.delta
                 && let Some(content) = delta.content
@@ -237,7 +243,6 @@ impl SseParser {
                             message: Some("Provider response exceeded size limit".to_string()),
                         });
                     }
-                    status.saw_data = true;
                     self.text.push_str(&sanitized);
                     on_delta(&sanitized);
                 }
@@ -370,7 +375,11 @@ impl AnthropicSseParser {
         status: &mut SseFeedStatus,
         on_delta: &mut impl FnMut(&str),
     ) -> Result<(), AiError> {
-        if line.is_empty() || line.starts_with(':') {
+        if line.is_empty() {
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            status.saw_frame = true;
             return Ok(());
         }
 
@@ -379,6 +388,7 @@ impl AnthropicSseParser {
         };
         let payload = rest.strip_prefix(' ').unwrap_or(rest).trim();
         if payload.is_empty() {
+            status.saw_frame = true;
             return Ok(());
         }
 
@@ -393,19 +403,19 @@ impl AnthropicSseParser {
                 message: Some("Malformed response from provider".to_string()),
             }
         })?;
+        // Any parsed event (including `ping`, `message_start`, thinking deltas and unknown event
+        // types) proves the stream is alive and resets the idle timer.
+        status.saw_frame = true;
 
         match parsed.kind.as_str() {
             "ping" => Ok(()),
-            "error" => {
-                status.saw_data = true;
-                Err(AiError::MidStream {
-                    message: parsed
-                        .error
-                        .and_then(|e| e.message)
-                        .as_deref()
-                        .map(sanitize_provider_message),
-                })
-            }
+            "error" => Err(AiError::MidStream {
+                message: parsed
+                    .error
+                    .and_then(|e| e.message)
+                    .as_deref()
+                    .map(sanitize_provider_message),
+            }),
             "message_start" => {
                 if let Some(model) = parsed.message.and_then(|m| m.model) {
                     let clean = sanitize_log_value(&model, MAX_MODEL_ID_CHARS);
@@ -413,7 +423,6 @@ impl AnthropicSseParser {
                         self.model_used = clean;
                     }
                 }
-                status.saw_data = true;
                 Ok(())
             }
             "content_block_delta" => {
@@ -429,7 +438,6 @@ impl AnthropicSseParser {
                                 message: Some("Provider response exceeded size limit".to_string()),
                             });
                         }
-                        status.saw_data = true;
                         self.text.push_str(&sanitized);
                         on_delta(&sanitized);
                     }
@@ -441,13 +449,11 @@ impl AnthropicSseParser {
                     && !reason.is_empty()
                 {
                     self.stop_reason = Some(sanitize_log_value(&reason, 64));
-                    status.saw_data = true;
                 }
                 Ok(())
             }
             "message_stop" => {
                 self.saw_stop = true;
-                status.saw_data = true;
                 status.done = true;
                 Ok(())
             }
@@ -551,23 +557,35 @@ mod tests {
     }
 
     #[test]
-    fn keep_alive_and_empty_data_frames_do_not_mark_saw_data() {
-        let mut parser = SseParser::new("test");
-        let status = parser
-            .feed(
-                b": OPENROUTER PROCESSING\n\ndata: {}\ndata: {\"choices\":[{\"delta\":{}}]}\n",
-                &mut |_| {},
-            )
-            .expect("feed ok");
-        assert!(!status.saw_data);
-        assert!(!status.done);
+    fn keep_alive_empty_data_reasoning_and_ping_frames_mark_activity_without_finishing() {
+        for chunk in [
+            b": OPENROUTER PROCESSING\n".as_slice(),
+            b"data: {}\n",
+            b"data: {\"choices\":[{\"delta\":{}}]}\n",
+            b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n",
+        ] {
+            let mut parser = SseParser::new("test");
+            let status = parser.feed(chunk, &mut |_| {}).expect("feed ok");
+            assert!(status.saw_frame, "frame should reset idle timeout");
+            assert!(!status.done);
+        }
 
         let mut ant = AnthropicSseParser::new("claude");
         let ant_status = ant
-            .feed(b"event: ping\ndata: {\"type\":\"ping\"}\n\n", &mut |_| {})
+            .feed(
+                b"event: ping\ndata: {\"type\":\"ping\"}\n\n: comment\n",
+                &mut |_| {},
+            )
             .expect("feed ok");
-        assert!(!ant_status.saw_data);
+        assert!(ant_status.saw_frame);
         assert!(!ant_status.done);
+
+        // Partial lines buffered without a terminator are not frames yet.
+        let mut partial = SseParser::new("test");
+        let partial_status = partial
+            .feed(b"data: {\"choices\":", &mut |_| {})
+            .expect("feed ok");
+        assert!(!partial_status.saw_frame);
     }
 
     #[test]

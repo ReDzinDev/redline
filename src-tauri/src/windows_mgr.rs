@@ -392,6 +392,9 @@ pub fn minimize_popup(app: &AppHandle, yield_focus: bool) {
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
             let _ = window.set_skip_taskbar(false);
+            // While minimized with preserved progress, drop the WebView2 into low-memory mode
+            // too (the Focused/Resized restore handlers switch it back to visible + normal).
+            set_popup_webview_state(&window, false);
             if let Ok(hwnd) = window.hwnd() {
                 if yield_focus {
                     placement::minimize_window_syscommand(hwnd.0 as isize);
