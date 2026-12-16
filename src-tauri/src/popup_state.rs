@@ -26,6 +26,8 @@ pub struct PopupLifecycle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlurAction {
     Ignore,
+    /// Visible popup still inside its activation grace window: re-check after this delay.
+    Defer(Duration),
     Minimize,
     Dismiss,
 }
@@ -46,6 +48,10 @@ impl PopupLifecycle {
 
     pub fn is_minimized(&self) -> bool {
         self.phase == PopupPhase::Minimized
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.phase == PopupPhase::Hidden
     }
 
     pub fn begin_capture(&mut self) {
@@ -125,10 +131,11 @@ impl PopupLifecycle {
         if self.phase != PopupPhase::Visible {
             return BlurAction::Ignore;
         }
-        if let Some(at) = self.activated_at
-            && now.saturating_duration_since(at) < BLUR_DISMISS_GRACE
-        {
-            return BlurAction::Ignore;
+        if let Some(at) = self.activated_at {
+            let elapsed = now.saturating_duration_since(at);
+            if elapsed < BLUR_DISMISS_GRACE {
+                return BlurAction::Defer(BLUR_DISMISS_GRACE.saturating_sub(elapsed));
+            }
         }
         if has_active_capture && self.has_progress {
             BlurAction::Minimize
@@ -157,7 +164,11 @@ mod tests {
         assert_eq!(lc.phase(), PopupPhase::Visible);
         assert_eq!(
             lc.blur_action(true, t0 + Duration::from_millis(100)),
-            BlurAction::Ignore
+            BlurAction::Defer(Duration::from_millis(250))
+        );
+        assert_eq!(
+            lc.blur_action(true, t0 + Duration::from_millis(349)),
+            BlurAction::Defer(Duration::from_millis(1))
         );
 
         // Without progress, blur dismisses cleanly instead of leaving an orphaned taskbar tab.
@@ -188,6 +199,29 @@ mod tests {
     }
 
     #[test]
+    fn blur_inside_grace_defers_then_minimizes_with_progress_once_grace_ends() {
+        let t0 = Instant::now();
+        let mut lc = PopupLifecycle::default();
+        lc.begin_capture();
+        lc.activate_after_capture(t0);
+        lc.set_has_progress(true);
+
+        assert_eq!(
+            lc.blur_action(true, t0 + Duration::from_millis(100)),
+            BlurAction::Defer(Duration::from_millis(250))
+        );
+        assert_eq!(
+            lc.blur_action(
+                true,
+                t0 + Duration::from_millis(100) + Duration::from_millis(250)
+            ),
+            BlurAction::Minimize
+        );
+        // A deferred blur does not change lifecycle state; it only re-checks later.
+        assert_eq!(lc.phase(), PopupPhase::Visible);
+    }
+
+    #[test]
     fn restore_replays_pending_expand_and_resets_grace_timer() {
         let t0 = Instant::now();
         let mut lc = PopupLifecycle::default();
@@ -202,7 +236,11 @@ mod tests {
         assert_eq!(lc.phase(), PopupPhase::Visible);
         assert_eq!(
             lc.blur_action(true, t1 + Duration::from_millis(50)),
-            BlurAction::Ignore
+            BlurAction::Defer(Duration::from_millis(300))
+        );
+        assert_eq!(
+            lc.blur_action(true, t1 + BLUR_DISMISS_GRACE),
+            BlurAction::Minimize
         );
         assert_eq!(lc.on_os_restored(t1), None);
 

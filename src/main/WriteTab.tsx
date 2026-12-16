@@ -108,6 +108,9 @@ export function WriteTab({
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
       }
+      // Switching tabs unmounts WriteTab; stop any in-flight stream so it does not keep
+      // streaming/billing into a discarded component.
+      cancelRewrite().catch(() => {});
     };
   }, []);
 

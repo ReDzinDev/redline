@@ -20,6 +20,28 @@ use crate::dto::{ApiErrorDto, AppStatusDto, KeyTestResultDto, ModelOptionDto, Se
 use crate::secrets;
 use crate::settings::{self as settings_store, normalize_theme};
 
+/// Transactionally applies `mutate` to a clone of the in-memory settings and persists it before
+/// committing the clone. If persistence fails (or `mutate` returns an error), the live settings
+/// and the on-disk file are left unchanged. `mutate` returns `(value, changed)`; when `changed`
+/// is false no write occurs and `value` is returned alongside the current snapshot.
+fn update_settings<T>(
+    settings: &std::sync::Mutex<settings_store::Settings>,
+    path: &std::path::Path,
+    mutate: impl FnOnce(&mut settings_store::Settings) -> Result<(T, bool), ApiErrorDto>,
+) -> Result<(T, SettingsDto), ApiErrorDto> {
+    let mut guard = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut draft = guard.clone();
+    let (value, changed) = mutate(&mut draft)?;
+    if changed {
+        settings_store::save_to_path(path, &draft)
+            .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
+        *guard = draft;
+    }
+    Ok((value, SettingsDto::from(&*guard)))
+}
+
 #[tauri::command]
 pub fn get_app_status(
     app: AppHandle,
@@ -286,22 +308,19 @@ pub fn save_provider(
         None
     };
 
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.provider = parsed.as_str().to_string();
-    if let Some(url) = validated_local_url {
-        match parsed {
-            ProviderKind::Ollama => guard.ollama_base_url = url,
-            ProviderKind::LmStudio => guard.lmstudio_base_url = url,
-            _ => {}
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.provider = parsed.as_str().to_string();
+        if let Some(url) = validated_local_url {
+            match parsed {
+                ProviderKind::Ollama => draft.ollama_base_url = url,
+                ProviderKind::LmStudio => draft.lmstudio_base_url = url,
+                _ => {}
+            }
         }
-    }
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
+        Ok(((), true))
+    })?;
     log::info!("updated active provider={}", parsed.as_str());
-    Ok(SettingsDto::from(&*guard))
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -317,36 +336,32 @@ pub fn save_model(
         return Err(ApiErrorDto::new("invalid_model", None));
     }
 
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let target_provider = provider
-        .as_deref()
-        .map(ProviderKind::parse)
-        .unwrap_or_else(|| guard.active_provider());
+    let (target_provider, dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        let target_provider = provider
+            .as_deref()
+            .map(ProviderKind::parse)
+            .unwrap_or_else(|| draft.active_provider());
 
-    if target_provider == ProviderKind::OpenRouter {
-        if !CURATED_MODELS.iter().any(|m| m.id == trimmed) {
-            return Err(ApiErrorDto::new("invalid_model", None));
+        if target_provider == ProviderKind::OpenRouter {
+            if !CURATED_MODELS.iter().any(|m| m.id == trimmed) {
+                return Err(ApiErrorDto::new("invalid_model", None));
+            }
+            draft.model = trimmed.to_string();
+            draft.custom_model_id = None;
+            draft.custom_model_reasoning = None;
+        } else {
+            draft
+                .provider_models
+                .insert(target_provider.as_str().to_string(), trimmed.to_string());
         }
-        guard.model = trimmed.to_string();
-        guard.custom_model_id = None;
-        guard.custom_model_reasoning = None;
-    } else {
-        guard
-            .provider_models
-            .insert(target_provider.as_str().to_string(), trimmed.to_string());
-    }
-
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
+        Ok((target_provider, true))
+    })?;
     log::info!(
         "updated active model for provider={} to {}",
         target_provider.as_str(),
         sanitize_log_value(trimmed, 128)
     );
-    Ok(SettingsDto::from(&*guard))
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -371,22 +386,18 @@ pub async fn save_custom_model(
         None => None,
     };
 
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.custom_model_id = trimmed;
-    guard.custom_model_reasoning = derived_reasoning;
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.custom_model_id = trimmed;
+        draft.custom_model_reasoning = derived_reasoning;
+        Ok(((), true))
+    })?;
     log::info!(
         "updated custom_model_id={:?}",
-        guard
-            .custom_model_id
+        dto.custom_model_id
             .as_deref()
             .map(|m| sanitize_log_value(m, 128))
     );
-    Ok(SettingsDto::from(&*guard))
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -397,20 +408,17 @@ pub fn save_privacy(
     require_zdr: bool,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.deny_data_collection = deny_data_collection;
-    guard.require_zdr = require_zdr;
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.deny_data_collection = deny_data_collection;
+        draft.require_zdr = require_zdr;
+        Ok(((), true))
+    })?;
     log::info!(
         "updated privacy settings: deny_data_collection={} require_zdr={}",
-        guard.deny_data_collection,
-        guard.require_zdr
+        dto.deny_data_collection,
+        dto.require_zdr
     );
-    Ok(SettingsDto::from(&*guard))
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -428,16 +436,13 @@ pub fn save_dialect(
         _ => "american",
     };
 
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.dialect = normalized.to_string();
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.dialect = normalized.to_string();
+        Ok(((), true))
+    })?;
     state.grammar.set_dialect(normalized);
     log::info!("updated grammar dialect={normalized}");
-    Ok(SettingsDto::from(&*guard))
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -450,16 +455,10 @@ pub fn save_theme(
     require_window(&window, WINDOW_MAIN)?;
     let normalized = normalize_theme(&theme);
 
-    let dto = {
-        let mut guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.theme = normalized.to_string();
-        settings_store::save_to_path(&state.settings_path, &guard)
-            .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
-        SettingsDto::from(&*guard)
-    };
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.theme = normalized.to_string();
+        Ok(((), true))
+    })?;
 
     let _ = app.emit_to(WINDOW_POPUP, "settings:theme-changed", normalized);
     let _ = app.emit_to(WINDOW_MAIN, "settings:theme-changed", normalized);
@@ -474,24 +473,17 @@ pub fn add_dictionary_word(
     word: String,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_known_window(&window)?;
-    let (dto, words) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let added = guard.add_dictionary_word(&word).map_err(|reason| {
+    let (added, dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        let added = draft.add_dictionary_word(&word).map_err(|reason| {
             ApiErrorDto::new("invalid_dictionary_word", Some(reason.to_string()))
         })?;
-        if added {
-            settings_store::save_to_path(&state.settings_path, &guard)
-                .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
-        }
-        (
-            SettingsDto::from(&*guard),
-            guard.personal_dictionary.clone(),
-        )
-    };
-    state.grammar.set_personal_dictionary(words);
+        Ok((added, added))
+    })?;
+    if added {
+        state
+            .grammar
+            .set_personal_dictionary(dto.personal_dictionary.clone());
+    }
     Ok(dto)
 }
 
@@ -502,21 +494,15 @@ pub fn remove_dictionary_word(
     word: String,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let (dto, words) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.remove_dictionary_word(&word) {
-            settings_store::save_to_path(&state.settings_path, &guard)
-                .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
-        }
-        (
-            SettingsDto::from(&*guard),
-            guard.personal_dictionary.clone(),
-        )
-    };
-    state.grammar.set_personal_dictionary(words);
+    let (removed, dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        let removed = draft.remove_dictionary_word(&word);
+        Ok((removed, removed))
+    })?;
+    if removed {
+        state
+            .grammar
+            .set_personal_dictionary(dto.personal_dictionary.clone());
+    }
     Ok(dto)
 }
 
@@ -528,22 +514,15 @@ pub fn toggle_lint_rule(
     enabled: bool,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_known_window(&window)?;
-    let (dto, disabled_rules) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft
             .set_lint_rule_disabled(&rule_name, !enabled)
             .map_err(|reason| ApiErrorDto::new("invalid_lint_rule", Some(reason.to_string())))?;
-        settings_store::save_to_path(&state.settings_path, &guard)
-            .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
-        (
-            SettingsDto::from(&*guard),
-            guard.disabled_lint_rules.clone(),
-        )
-    };
-    state.grammar.set_disabled_rules(disabled_rules);
+        Ok(((), true))
+    })?;
+    state
+        .grammar
+        .set_disabled_rules(dto.disabled_lint_rules.clone());
     Ok(dto)
 }
 
@@ -579,24 +558,13 @@ pub fn save_hotkey(
         }
     }
 
-    let save_result = {
-        let mut guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev_saved = guard.hotkey.clone();
-        guard.hotkey = next.to_string();
-        match settings_store::save_to_path(&state.settings_path, &guard) {
-            Ok(()) => Ok(SettingsDto::from(&*guard)),
-            Err(err) => {
-                guard.hotkey = prev_saved;
-                Err(err)
-            }
-        }
-    };
+    let save_result = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.hotkey = next.to_string();
+        Ok(((), true))
+    });
 
     match save_result {
-        Ok(dto) => {
+        Ok(((), dto)) => {
             *state
                 .hotkey_conflict
                 .lock()
@@ -609,10 +577,7 @@ pub fn save_hotkey(
                 let _ = app.global_shortcut().unregister(next);
                 let _ = app.global_shortcut().register(previous.as_str());
             }
-            Err(ApiErrorDto::new(
-                "settings_save_failed",
-                Some(err.to_string()),
-            ))
+            Err(err)
         }
     }
 }
@@ -624,14 +589,11 @@ pub fn save_history_enabled(
     enabled: bool,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.history_enabled = enabled;
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
-    Ok(SettingsDto::from(&*guard))
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.history_enabled = enabled;
+        Ok(((), true))
+    })?;
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -649,14 +611,11 @@ pub fn save_auto_run_action(
         _ => None,
     };
 
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.auto_run_action = normalized;
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
-    Ok(SettingsDto::from(&*guard))
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.auto_run_action = normalized;
+        Ok(((), true))
+    })?;
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -682,12 +641,79 @@ pub fn complete_welcome(
     state: State<'_, AppState>,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let mut guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.welcome_completed = true;
-    settings_store::save_to_path(&state.settings_path, &guard)
-        .map_err(|err| ApiErrorDto::new("settings_save_failed", Some(err.to_string())))?;
-    Ok(SettingsDto::from(&*guard))
+    let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
+        draft.welcome_completed = true;
+        Ok(((), true))
+    })?;
+    Ok(dto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("redline_settings_cmd_{label}_{nanos}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn failed_persist_leaves_in_memory_settings_and_disk_unchanged() {
+        let dir = temp_dir("failed");
+        // A regular file as the parent path makes write_atomic_json fail deterministically.
+        let not_a_dir = dir.join("not_a_dir");
+        std::fs::write(&not_a_dir, "x").expect("write blocker");
+        let fail_path = not_a_dir.join("settings.json");
+        let settings = std::sync::Mutex::new(Settings::default());
+
+        let err = update_settings::<()>(&settings, &fail_path, |draft| {
+            draft.provider = "openai".to_string();
+            draft.deny_data_collection = false;
+            draft.require_zdr = true;
+            Ok(((), true))
+        })
+        .expect_err("save must fail");
+        assert_eq!(err.code, "settings_save_failed");
+        assert_eq!(*settings.lock().expect("settings"), Settings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_persist_commits_and_unchanged_mutation_is_not_written() {
+        let dir = temp_dir("commit");
+        let path = dir.join("settings.json");
+        let settings = std::sync::Mutex::new(Settings::default());
+
+        let ((), dto) = update_settings(&settings, &path, |draft| {
+            draft.provider = "openai".to_string();
+            draft.deny_data_collection = false;
+            Ok(((), true))
+        })
+        .expect("save succeeds");
+        assert_eq!(dto.provider, "openai");
+        assert!(!dto.deny_data_collection);
+        assert_eq!(settings.lock().expect("settings").provider, "openai");
+        let reloaded = settings_store::load_from_path(&path);
+        assert_eq!(reloaded.settings.provider, "openai");
+        assert!(!reloaded.settings.deny_data_collection);
+
+        // changed == false must not write (an unwritable path would surface if it tried).
+        let not_a_dir = dir.join("blocker");
+        std::fs::write(&not_a_dir, "x").expect("write blocker");
+        let ((), _) = update_settings::<()>(&settings, &not_a_dir.join("settings.json"), |draft| {
+            draft.provider = "gemini".to_string();
+            Ok(((), false))
+        })
+        .expect("unchanged mutation skips persistence");
+        assert_eq!(settings.lock().expect("settings").provider, "openai");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

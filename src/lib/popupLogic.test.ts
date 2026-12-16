@@ -14,6 +14,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "streaming",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: true,
       }),
@@ -25,6 +26,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "error",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: true,
       }),
@@ -34,6 +36,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "cut_off",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: true,
       }),
@@ -45,10 +48,32 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "complete",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: false,
       }),
     ).toBe("paste_ai");
+  });
+
+  it("closes instead of pasting when the AI result was edited to empty text", () => {
+    expect(
+      resolveEnterAction({
+        phase: "ready",
+        aiStatus: "complete",
+        aiTextEmpty: true,
+        aiUnchanged: false,
+        harperFixesApplied: false,
+      }),
+    ).toBe("close");
+    expect(
+      resolveEnterAction({
+        phase: "ready",
+        aiStatus: "complete",
+        aiTextEmpty: true,
+        aiUnchanged: false,
+        harperFixesApplied: true,
+      }),
+    ).toBe("close");
   });
 
   it("pastes Harper-fixed text when complete AI result equals already-fixed input", () => {
@@ -56,6 +81,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "complete",
+        aiTextEmpty: false,
         aiUnchanged: true,
         harperFixesApplied: true,
       }),
@@ -67,6 +93,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "complete",
+        aiTextEmpty: false,
         aiUnchanged: true,
         harperFixesApplied: false,
       }),
@@ -78,6 +105,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "idle",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: true,
       }),
@@ -89,6 +117,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "ready",
         aiStatus: "idle",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: false,
       }),
@@ -100,6 +129,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "capturing",
         aiStatus: "idle",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: false,
       }),
@@ -108,6 +138,7 @@ describe("resolveEnterAction (section 4 table)", () => {
       resolveEnterAction({
         phase: "error",
         aiStatus: "idle",
+        aiTextEmpty: false,
         aiUnchanged: false,
         harperFixesApplied: false,
       }),

@@ -49,6 +49,9 @@ pub struct ActiveCapture {
 pub struct AppState {
     pub quitting: AtomicBool,
     pub hotkey_paused: AtomicBool,
+    /// Re-entrancy guard for `accept_popup_result` so a double Enter/click cannot start a
+    /// second paste while the first accept is still in flight.
+    pub popup_accepting: AtomicBool,
     pub popup: Mutex<PopupLifecycle>,
     pub session_counter: AtomicU64,
     pub active_capture: Mutex<Option<ActiveCapture>>,
@@ -506,6 +509,7 @@ pub fn run() {
             app.manage(AppState {
                 quitting: AtomicBool::new(false),
                 hotkey_paused: AtomicBool::new(false),
+                popup_accepting: AtomicBool::new(false),
                 popup: Mutex::new(PopupLifecycle::default()),
                 session_counter: AtomicU64::new(0),
                 active_capture: Mutex::new(None),

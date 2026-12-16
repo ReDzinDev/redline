@@ -1,7 +1,9 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::ActiveCapture;
 use crate::AppState;
 use crate::ai::prompts::{restore_line_endings, sanitize_output_text};
 use crate::app_info::{WINDOW_MAIN, WINDOW_POPUP, sanitize_log_value};
@@ -10,6 +12,77 @@ use crate::commands::{require_known_window, require_window};
 use crate::dto::{AcceptHistoryMetaDto, AcceptResultDto, ApiErrorDto, PendingEditorDraft};
 use crate::history::NewHistoryEntry;
 use crate::windows_mgr;
+
+/// Releases `AppState::popup_accepting` when an accept command returns (success or error).
+struct AcceptGuard<'a>(&'a AtomicBool);
+
+impl Drop for AcceptGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Atomically claims the active capture only when it belongs to `session_id`; a stale/double
+/// accept leaves another session's capture untouched and gets `None`.
+fn claim_capture(
+    active: &std::sync::Mutex<Option<ActiveCapture>>,
+    session_id: u64,
+) -> Option<ActiveCapture> {
+    let mut guard = active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.as_ref() {
+        Some(c) if c.session_id == session_id => guard.take(),
+        _ => None,
+    }
+}
+
+/// Rejects results that would paste nothing (for example an AI result edited down to blank).
+fn validate_accept_text(text: &str) -> Result<(), ApiErrorDto> {
+    if text.trim().is_empty() {
+        Err(ApiErrorDto::new(
+            "empty_accept",
+            Some("There is nothing to paste.".to_string()),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Restores the claimed capture and re-shows the popup when the paste worker failed after the
+/// popup was hidden, so the user still sees the result and error notice instead of losing it.
+fn restore_capture_after_failed_accept(
+    app: &AppHandle,
+    state: &AppState,
+    capture: ActiveCapture,
+    session_id: u64,
+) {
+    let still_current_session = state.session_counter.load(Ordering::SeqCst) == session_id;
+    let popup_hidden = state
+        .popup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_hidden();
+    if !still_current_session || !popup_hidden {
+        return;
+    }
+
+    let restored = {
+        let mut active = state
+            .active_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.is_none() {
+            *active = Some(capture);
+            true
+        } else {
+            false
+        }
+    };
+    if restored {
+        windows_mgr::reshow_popup_for_notice(app);
+    }
+}
 
 #[tauri::command]
 pub fn resize_popup(
@@ -88,6 +161,19 @@ pub async fn accept_popup_result(
     history_meta: Option<AcceptHistoryMetaDto>,
 ) -> Result<AcceptResultDto, ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
+
+    // Re-entrancy guard: a double Enter/click while the first accept is still running must not
+    // hide/paste/copy twice or record duplicate history.
+    if state.popup_accepting.swap(true, Ordering::SeqCst) {
+        return Err(ApiErrorDto::new(
+            "accept_in_progress",
+            Some("A paste is already in progress.".to_string()),
+        ));
+    }
+    let _accept_guard = AcceptGuard(&state.popup_accepting);
+
+    validate_accept_text(&text)?;
+
     crate::cancel_inflight(&state, WINDOW_POPUP);
     *state
         .pending_too_long_draft
@@ -95,75 +181,63 @@ pub async fn accept_popup_result(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
     // Atomically claim the matching session's ActiveCapture BEFORE awaiting popup hide so a
-    // concurrent hotkey press for another window cannot substitute a different target.
-    let active = {
-        let mut guard = state
-            .active_capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|c| c.session_id == session_id) {
-            guard.take()
-        } else {
-            None
-        }
+    // concurrent hotkey press for another window cannot substitute a different target. A missing
+    // or mismatched capture (stale/double accept) is rejected instead of falling back to copying
+    // text to the clipboard, which would overwrite the clipboard and duplicate history.
+    let Some(capture) = claim_capture(&state.active_capture, session_id) else {
+        return Err(ApiErrorDto::new("accept_stale", None));
     };
 
     windows_mgr::hide_popup_and_wait(&app).await;
 
     let sanitized_text = sanitize_output_text(&text);
-    let source_app = active
-        .as_ref()
-        .map(|c| sanitize_log_value(&c.target.process_name, 128));
+    let source_app = Some(sanitize_log_value(&capture.target.process_name, 128));
+    let final_text = restore_line_endings(&sanitized_text, capture.original_line_ending);
+    let target = capture.target.clone();
+    let paste_app = app.clone();
 
-    let outcome = if let Some(capture) = active {
-        let final_text = restore_line_endings(&sanitized_text, capture.original_line_ending);
-        let target = capture.target;
-        let paste_app = app.clone();
+    let paste_result = tauri::async_runtime::spawn_blocking(move || {
+        paste_app
+            .state::<AppState>()
+            .worker
+            .paste_result(target, final_text)
+    })
+    .await;
 
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            paste_app
-                .state::<AppState>()
-                .worker
-                .paste_result(target, final_text)
-        })
-        .await
-        .map_err(|err| ApiErrorDto::new("paste_failed", Some(err.to_string())))?
-        .map_err(|err| ApiErrorDto::new(err.code(), Some(err.to_string())))?;
-
-        match res {
-            PasteOutcome::Pasted { rendered } => {
-                log::info!(
-                    "popup accepted and pasted: session={} app={:?} rendered={}",
-                    session_id,
-                    source_app,
-                    rendered
-                );
-                "pasted"
-            }
-            PasteOutcome::CopiedFallback => {
-                log::info!(
-                    "popup accepted via clipboard fallback: session={} app={:?}",
-                    session_id,
-                    source_app
-                );
-                windows_mgr::reshow_popup_for_notice(&app);
-                "copied_fallback"
-            }
+    let outcome = match paste_result {
+        Ok(Ok(PasteOutcome::Pasted { rendered })) => {
+            log::info!(
+                "popup accepted and pasted: session={} app={:?} rendered={}",
+                session_id,
+                source_app.as_deref(),
+                rendered
+            );
+            "pasted"
         }
-    } else {
-        let copy_app = app.clone();
-        let copy_text = sanitized_text.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            copy_app
-                .state::<AppState>()
-                .worker
-                .copy_plain_text(copy_text)
-        })
-        .await
-        .map_err(|err| ApiErrorDto::new("clipboard_busy", Some(err.to_string())))?
-        .map_err(|err| ApiErrorDto::new(err.code(), Some(err.to_string())))?;
-        windows_mgr::reshow_popup_for_notice(&app);
-        "copied_fallback"
+        Ok(Ok(PasteOutcome::CopiedFallback)) => {
+            log::info!(
+                "popup accepted via clipboard fallback: session={} app={:?}",
+                session_id,
+                source_app.as_deref()
+            );
+            windows_mgr::reshow_popup_for_notice(&app);
+            "copied_fallback"
+        }
+        Ok(Err(err)) => {
+            log::warn!(
+                "popup accept paste failed: session={} code={} app={:?}",
+                session_id,
+                err.code(),
+                source_app.as_deref()
+            );
+            restore_capture_after_failed_accept(&app, &state, capture, session_id);
+            return Err(ApiErrorDto::new(err.code(), Some(err.to_string())));
+        }
+        Err(err) => {
+            log::error!("popup accept task join error: session={}", session_id);
+            restore_capture_after_failed_accept(&app, &state, capture, session_id);
+            return Err(ApiErrorDto::new("paste_failed", Some(err.to_string())));
+        }
     };
 
     // Save history entry if history is enabled (covers both AI rewrites and Harper-only pastes).
@@ -350,4 +424,73 @@ pub fn take_pending_main_tab(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_capture(session_id: u64) -> ActiveCapture {
+        ActiveCapture {
+            session_id,
+            target: crate::platform::focus::TargetWindow {
+                hwnd: 1,
+                process_name: "notepad.exe".to_string(),
+                pid: 2,
+                is_elevated: false,
+            },
+            original_line_ending: crate::ai::prompts::LineEnding::Lf,
+        }
+    }
+
+    #[test]
+    fn accept_rejects_empty_or_whitespace_only_text() {
+        for empty in ["", "   ", "\n\t\r\n"] {
+            let err = validate_accept_text(empty).expect_err("empty accept must be rejected");
+            assert_eq!(err.code, "empty_accept");
+        }
+        validate_accept_text("Fixed text.").expect("non-empty accept is allowed");
+    }
+
+    #[test]
+    fn stale_or_double_accept_cannot_claim_a_capture_and_leaves_other_sessions_intact() {
+        let active = std::sync::Mutex::new(Some(test_capture(7)));
+
+        // A stale session id (or a second Enter after the capture was claimed) gets nothing.
+        assert!(claim_capture(&active, 6).is_none());
+        assert_eq!(
+            active
+                .lock()
+                .expect("active")
+                .as_ref()
+                .map(|c| c.session_id),
+            Some(7),
+            "a mismatched session must not consume the live capture"
+        );
+
+        let claimed = claim_capture(&active, 7).expect("matching capture");
+        assert_eq!(claimed.session_id, 7);
+        assert!(claimed.target.hwnd > 0);
+        assert!(active.lock().expect("active").is_none());
+
+        // Once claimed, a repeated accept for the same session cannot claim it again.
+        assert!(claim_capture(&active, 7).is_none());
+    }
+
+    #[test]
+    fn accept_guard_blocks_reentry_and_releases_on_drop() {
+        let flag = AtomicBool::new(false);
+        assert!(!flag.swap(true, Ordering::SeqCst), "first accept enters");
+        {
+            let _guard = AcceptGuard(&flag);
+            assert!(
+                flag.swap(true, Ordering::SeqCst),
+                "second accept must be blocked"
+            );
+        }
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "guard releases when accept returns"
+        );
+    }
 }

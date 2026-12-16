@@ -116,6 +116,60 @@ describe("WriteTab component", () => {
     });
   });
 
+  it("cancels an in-flight rewrite when unmounted (for example when switching tabs away)", async () => {
+    const { unmount } = render(
+      <WriteTab
+        text="Draft sentence."
+        sourceApp={null}
+        draftRevision={1}
+        recentCustom={[]}
+        onTextChange={() => {}}
+        onRecentCustomChange={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    await waitFor(() => expect(screen.getByText(/Streaming/i)).toBeInTheDocument());
+
+    mocks.cancelRewrite.mockClear();
+    unmount();
+    expect(mocks.cancelRewrite).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Done visible when the result is cleared in edit mode and hides Use this afterwards", async () => {
+    const { unmount } = render(
+      <WriteTab
+        text="Original sentence."
+        sourceApp={null}
+        draftRevision={1}
+        recentCustom={[]}
+        onTextChange={() => {}}
+        onRecentCustomChange={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: 1,
+        text: "Improved sentence.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: null,
+        elapsedMs: 120,
+        unchanged: false,
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }), { detail: 1 });
+    fireEvent.change(screen.getByLabelText("Edit AI result"), { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "Use this" })).not.toBeInTheDocument();
+    unmount();
+  });
+
   it("resets stale AI result on incoming draftRevision and stops streaming on Escape", async () => {
     const { rerender } = render(
       <WriteTab

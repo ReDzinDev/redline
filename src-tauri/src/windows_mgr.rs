@@ -156,39 +156,16 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
                 return;
             }
             let state = app_handle.state::<AppState>();
-            if state.blur_action_now() == BlurAction::Ignore {
-                return;
-            }
-            // Brief debounce so clicking or right-clicking Redline's taskbar button completes
-            // natively in Explorer without fighting a premature blur transition.
-            let blur_app = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(75)).await;
-                let check_app = blur_app.clone();
-                let _ = blur_app.run_on_main_thread(move || {
-                    if is_popup_foreground(&check_app)
-                        || is_popup_minimized(&check_app)
-                        || placement::is_foreground_taskbar()
-                    {
-                        return;
-                    }
-                    let st = check_app.state::<AppState>();
-                    match st.blur_action_now() {
-                        BlurAction::Ignore => {}
-                        BlurAction::Minimize => minimize_popup(&check_app, false),
-                        BlurAction::Dismiss => {
-                            crate::cancel_inflight(&st, WINDOW_POPUP);
-                            *st.active_capture
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                            *st.pending_too_long_draft
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                            hide_popup(&check_app);
-                        }
-                    }
-                });
-            });
+            let delay = match state.blur_action_now() {
+                BlurAction::Ignore => return,
+                // A blur inside the activation grace window must be re-checked when the grace
+                // period ends, not dropped (clicking away quickly must still dismiss cleanly).
+                BlurAction::Defer(remaining) => remaining,
+                // Brief debounce so clicking or right-clicking Redline's taskbar button completes
+                // natively in Explorer without fighting a premature blur transition.
+                BlurAction::Minimize | BlurAction::Dismiss => Duration::from_millis(75),
+            };
+            schedule_popup_blur_check(&app_handle, delay);
         }
         WindowEvent::Focused(true) => {
             if is_popup_minimized(&app_handle) {
@@ -328,6 +305,46 @@ pub fn focus_popup_webview(window: &WebviewWindow) {
 
 #[cfg(not(windows))]
 pub fn focus_popup_webview(_window: &WebviewWindow) {}
+
+/// Re-checks a popup blur after `delay` (normal taskbar-click debounce or the remainder of the
+/// activation grace window). If the grace period is still running when the timer fires (for
+/// example, a tick early), schedules another check for the remaining time.
+fn schedule_popup_blur_check(app: &AppHandle, delay: Duration) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let check_app = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if is_popup_foreground(&check_app)
+                || is_popup_minimized(&check_app)
+                || placement::is_foreground_taskbar()
+            {
+                return;
+            }
+            let st = check_app.state::<AppState>();
+            match st.blur_action_now() {
+                BlurAction::Ignore => {}
+                BlurAction::Defer(remaining) => {
+                    schedule_popup_blur_check(
+                        &check_app,
+                        remaining.saturating_add(Duration::from_millis(10)),
+                    );
+                }
+                BlurAction::Minimize => minimize_popup(&check_app, false),
+                BlurAction::Dismiss => {
+                    crate::cancel_inflight(&st, WINDOW_POPUP);
+                    *st.active_capture
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    *st.pending_too_long_draft
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    hide_popup(&check_app);
+                }
+            }
+        });
+    });
+}
 
 /// Returns true if the popup HWND is currently visible at the OS level.
 pub fn is_popup_hwnd_visible(app: &AppHandle) -> bool {
