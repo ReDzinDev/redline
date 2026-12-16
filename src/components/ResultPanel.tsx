@@ -200,9 +200,9 @@ export function ResultPanel({
           </button>
         )}
 
-        {result.status === "complete" && result.text.length > 0 && (
+        {result.status === "complete" && (result.text.length > 0 || editing) && (
           <div className="flex items-center gap-1.5">
-            {!result.unchanged && !editing && (
+            {result.text.length > 0 && !result.unchanged && !editing && (
               <button
                 type="button"
                 aria-pressed={showDiff}
@@ -219,7 +219,7 @@ export function ResultPanel({
                 {showDiff ? MESSAGES.popup.resultTab : MESSAGES.popup.diffTab}
               </button>
             )}
-            {onToggleEdit && (
+            {onToggleEdit && (result.text.length > 0 || editing) && (
               <button
                 type="button"
                 aria-pressed={editing}
@@ -236,41 +236,45 @@ export function ResultPanel({
                 {editing ? MESSAGES.popup.doneEditing : MESSAGES.popup.edit}
               </button>
             )}
-            <button
-              type="button"
-              title={MESSAGES.popup.copyTitle}
-              onClick={(e) => {
-                if (e.detail > 0) e.currentTarget.blur();
-                onCopy(result.text);
-              }}
-              className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
-            >
-              {copied ? MESSAGES.popup.copied : MESSAGES.popup.copy}
-            </button>
-            {onPasteResult && !result.unchanged && (
-              <button
-                type="button"
-                title={MESSAGES.popup.replaceTitle}
-                onClick={(e) => {
-                  if (e.detail > 0) e.currentTarget.blur();
-                  onPasteResult();
-                }}
-                className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
-              >
-                {MESSAGES.popup.paste}
-              </button>
-            )}
-            {onUseResult && !result.unchanged && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  if (e.detail > 0) e.currentTarget.blur();
-                  onUseResult(result.text);
-                }}
-                className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
-              >
-                {MESSAGES.write.useThis}
-              </button>
+            {result.text.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  title={MESSAGES.popup.copyTitle}
+                  onClick={(e) => {
+                    if (e.detail > 0) e.currentTarget.blur();
+                    onCopy(result.text);
+                  }}
+                  className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  {copied ? MESSAGES.popup.copied : MESSAGES.popup.copy}
+                </button>
+                {onPasteResult && !result.unchanged && (
+                  <button
+                    type="button"
+                    title={MESSAGES.popup.replaceTitle}
+                    onClick={(e) => {
+                      if (e.detail > 0) e.currentTarget.blur();
+                      onPasteResult();
+                    }}
+                    className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    {MESSAGES.popup.paste}
+                  </button>
+                )}
+                {onUseResult && !result.unchanged && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      if (e.detail > 0) e.currentTarget.blur();
+                      onUseResult(result.text);
+                    }}
+                    className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    {MESSAGES.write.useThis}
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}

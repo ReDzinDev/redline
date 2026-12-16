@@ -499,6 +499,24 @@ export function formatApiError(err: ApiErrorDto): {
         detail: err.detail,
         nextStep: "none",
       };
+    case "accept_stale":
+      return {
+        headline: "That result is no longer active. Capture the text again to paste it.",
+        detail: err.detail,
+        nextStep: "none",
+      };
+    case "accept_in_progress":
+      return {
+        headline: "A paste is already in progress.",
+        detail: err.detail,
+        nextStep: "none",
+      };
+    case "empty_accept":
+      return {
+        headline: "There's nothing to paste.",
+        detail: null,
+        nextStep: "none",
+      };
     case "invalid_model":
       return {
         headline: "Choose a valid model ID.",

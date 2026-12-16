@@ -113,6 +113,7 @@ export function PopupApp() {
   const lintRequestIdRef = useRef(0);
   const expandedRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
+  const acceptInFlightRef = useRef(false);
 
   // Sync theme on mount and whenever Settings changes it.
   useEffect(() => {
@@ -445,6 +446,13 @@ export function PopupApp() {
 
   const handleAcceptText = useCallback(
     async (textToPaste: string, historyMeta: AcceptHistoryMetaDto) => {
+      // Double-Enter / double-click guard: only one accept may be in flight. Once a
+      // copied_fallback notice is shown the capture is already consumed, so ignore later accepts
+      // (pressing Enter again must not copy again or overwrite the notice with a false error).
+      if (acceptInFlightRef.current) return;
+      if (fallbackNotice?.kind === "info") return;
+      if (fallbackNotice?.kind === "error") setFallbackNotice(null);
+      acceptInFlightRef.current = true;
       try {
         const res = await acceptPopupResult(sessionIdRef.current, textToPaste, historyMeta);
         if (res.outcome === "copied_fallback") {
@@ -453,9 +461,11 @@ export function PopupApp() {
       } catch (err: unknown) {
         const headline = isApiError(err) ? formatApiError(err).headline : "Couldn't paste text.";
         setFallbackNotice({ kind: "error", text: headline });
+      } finally {
+        acceptInFlightRef.current = false;
       }
     },
-    [],
+    [fallbackNotice],
   );
 
   const handleCopy = useCallback(async (value: string) => {
@@ -530,6 +540,7 @@ export function PopupApp() {
         const action = resolveEnterAction({
           phase,
           aiStatus: result.status,
+          aiTextEmpty: result.text.trim().length === 0,
           aiUnchanged: result.unchanged,
           harperFixesApplied,
         });
@@ -615,6 +626,7 @@ export function PopupApp() {
   const enterOutcome = resolveEnterAction({
     phase,
     aiStatus: result.status,
+    aiTextEmpty: result.text.trim().length === 0,
     aiUnchanged: result.unchanged,
     harperFixesApplied,
   });

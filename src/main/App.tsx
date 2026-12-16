@@ -1,5 +1,6 @@
-import { type KeyboardEvent, useCallback, useEffect, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
+  cancelRewrite,
   getAppStatus,
   getCuratedModels,
   getSettings,
@@ -53,6 +54,19 @@ export function MainApp() {
   const [editorSourceApp, setEditorSourceApp] = useState<string | null>(null);
   const [draftRevision, setDraftRevision] = useState(0);
 
+  const activeTabRef = useRef<MainTab>("write");
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+  const navigateTab = useCallback((next: MainTab) => {
+    if (activeTabRef.current === "write" && next !== "write") {
+      // Leaving Write unmounts WriteTab; cancel any active stream for the main window.
+      cancelRewrite().catch(() => {});
+    }
+    activeTabRef.current = next;
+    setActiveTab(next);
+  }, []);
+
   const handleEditorTextChange = useCallback((next: string) => {
     setEditorText(next);
     persistDraft(next);
@@ -96,7 +110,7 @@ export function MainApp() {
     let unlistenTray: (() => void) | null = null;
 
     listenMainNavigate((tab) => {
-      setActiveTab(tab);
+      navigateTab(tab);
     })
       .then((fn) => {
         unlistenNav = fn;
@@ -108,7 +122,7 @@ export function MainApp() {
       persistDraft(draft.text);
       setEditorSourceApp(draft.sourceApp);
       setDraftRevision((r) => r + 1);
-      setActiveTab("write");
+      navigateTab("write");
     })
       .then((fn) => {
         unlistenDraft = fn;
@@ -140,7 +154,7 @@ export function MainApp() {
       if (unlistenTheme) unlistenTheme();
       if (unlistenTray) unlistenTray();
     };
-  }, []);
+  }, [navigateTab]);
 
   if (!status || !settings) {
     return <main className="h-full bg-canvas p-6 text-sm text-ink-muted" />;
@@ -183,7 +197,7 @@ export function MainApp() {
     e.preventDefault();
     const targetTab = tabs[nextIndex];
     if (!targetTab) return;
-    setActiveTab(targetTab.id);
+    navigateTab(targetTab.id);
     document.getElementById(`tab-${targetTab.id}`)?.focus();
   }
 
@@ -211,7 +225,7 @@ export function MainApp() {
                   aria-selected={selected}
                   aria-controls={`panel-${tab.id}`}
                   tabIndex={selected ? 0 : -1}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => navigateTab(tab.id)}
                   onKeyDown={(e) => handleTabKeyDown(e, idx)}
                   className={`rounded-md px-3 py-1 text-xs font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                     selected
@@ -248,7 +262,7 @@ export function MainApp() {
               setSettings((prev) => (prev ? { ...prev, recentCustomInstructions: next } : prev))
             }
             onSettingsChange={setSettings}
-            onOpenSettings={() => setActiveTab("settings")}
+            onOpenSettings={() => navigateTab("settings")}
           />
         )}
 
@@ -263,7 +277,7 @@ export function MainApp() {
               handleEditorTextChange(value);
               setEditorSourceApp(null);
               setDraftRevision((r) => r + 1);
-              setActiveTab("write");
+              navigateTab("write");
             }}
           />
         )}

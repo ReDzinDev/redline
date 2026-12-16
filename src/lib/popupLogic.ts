@@ -7,6 +7,8 @@ export type AiRunStatus = "idle" | "streaming" | "complete" | "cut_off" | "error
 export interface EnterContext {
   phase: "capturing" | "ready" | "error";
   aiStatus: AiRunStatus;
+  /** True when a completed AI result was edited down to empty/whitespace-only text. */
+  aiTextEmpty: boolean;
   aiUnchanged: boolean;
   harperFixesApplied: boolean;
 }
@@ -18,6 +20,7 @@ export type EnterOutcome = "paste_ai" | "paste_fixed" | "close" | "noop";
  * - Capturing or capture error -> noop
  * - Streaming -> noop ("Wait for the result or press Esc")
  * - Error or cut-off AI result -> noop (never falls back to pasting Harper-fixed text)
+ * - Complete AI result edited to empty -> close (never paste empty text)
  * - Complete AI result, different from input -> paste_ai
  * - Complete AI result, same as input, with Harper fixes already applied -> paste_fixed
  * - Complete AI result, same as input, no Harper fixes -> close ("No changes")
@@ -35,6 +38,7 @@ export function resolveEnterAction(ctx: EnterContext): EnterOutcome {
     case "cut_off":
       return "noop";
     case "complete":
+      if (ctx.aiTextEmpty) return "close";
       if (!ctx.aiUnchanged) return "paste_ai";
       return ctx.harperFixesApplied ? "paste_fixed" : "close";
     case "idle":

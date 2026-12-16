@@ -244,6 +244,71 @@ describe("PopupApp integration", () => {
     );
   });
 
+  it("keeps Done visible when the edited result is cleared and Esc then Enter closes instead of pasting empty text", async () => {
+    render(<PopupApp />);
+    emitReady("Original sentence.");
+
+    fireEvent.keyDown(window, { key: "1" });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "Improved sentence.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: null,
+        elapsedMs: 300,
+        unchanged: false,
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }), { detail: 1 });
+    fireEvent.change(screen.getByLabelText("Edit AI result"), { target: { value: "" } });
+    // Done must stay reachable while editing even when the textarea is empty.
+    expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Replace/i })).not.toBeInTheDocument();
+
+    // Esc leaves edit mode; Enter then closes cleanly instead of accepting empty text.
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(mocks.acceptPopupResult).not.toHaveBeenCalled();
+    expect(mocks.dismissPopup).toHaveBeenCalledWith(true);
+  });
+
+  it("ignores a second Enter while an accept is already in flight", async () => {
+    let resolveAccept: ((value: { outcome: "pasted" }) => void) | undefined;
+    mocks.acceptPopupResult.mockImplementation(
+      () =>
+        new Promise<{ outcome: "pasted" }>((resolve) => {
+          resolveAccept = resolve;
+        }),
+    );
+
+    render(<PopupApp />);
+    emitReady("Original sentence.");
+    fireEvent.keyDown(window, { key: "1" });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "Improved sentence.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: null,
+        elapsedMs: 300,
+        unchanged: false,
+      });
+    });
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() => expect(mocks.acceptPopupResult).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      resolveAccept?.({ outcome: "pasted" });
+      await Promise.resolve();
+    });
+    expect(mocks.acceptPopupResult).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves Harper fixes on Enter even if a follow-up AI rewrite returns unchanged", async () => {
     mocks.lintText.mockImplementation((text: string, reqId: number) =>
       Promise.resolve({
