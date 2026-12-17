@@ -101,6 +101,8 @@ export const MESSAGES = {
     chooseTone: "Choose tone",
     refineResult: "Refine AI result",
     editResult: "Edit AI result",
+    writeEditor: "Write editor",
+    customInstruction: "Custom instruction",
     selectIssue: (category: string, flagged: string) =>
       `Highlight ${category} suggestion for "${flagged}"`,
   },
@@ -149,6 +151,7 @@ export const MESSAGES = {
   grammar: {
     sectionLabel: "Grammar suggestions",
     checking: "Checking…",
+    checkFailed: "Couldn't check grammar right now.",
     englishOnly: "Grammar check: English only",
     fixAll: "Fix all",
     fixAllTitle: "Apply all spelling and grammar fixes (skips style suggestions)",
@@ -248,7 +251,7 @@ export const MESSAGES = {
     resultTab: "Result",
     diffTab: "Diff",
     copiedFallbackNotice:
-      "Couldn't refocus the original app — copied to your clipboard instead (press Ctrl+V).",
+      "Couldn't paste into the original app — copied to your clipboard instead (press Ctrl+V).",
     noChanges: "No changes",
     resultReadyAnnouncement: "Result ready",
     streamingLabel: "Streaming…",
@@ -272,6 +275,7 @@ export const MESSAGES = {
       "Redline can't read from apps running as administrator. Use the editor instead.",
     selection_too_long: "Too long for the popup.",
     clipboard_busy: "The clipboard is busy. Try again.",
+    clipboard_changed: "Your clipboard changed. Try again.",
     default: "Couldn't capture the selected text.",
   },
   settings: {
@@ -385,6 +389,8 @@ export function formatCaptureError(code: string): string {
       return MESSAGES.captureErrors.selection_too_long;
     case "clipboard_busy":
       return MESSAGES.captureErrors.clipboard_busy;
+    case "clipboard_changed":
+      return MESSAGES.captureErrors.clipboard_changed;
     default:
       return MESSAGES.captureErrors.default;
   }
@@ -490,6 +496,12 @@ export function formatApiError(err: ApiErrorDto): {
     case "clipboard_busy":
       return {
         headline: MESSAGES.captureErrors.clipboard_busy,
+        detail: err.detail,
+        nextStep: "retry",
+      };
+    case "clipboard_changed":
+      return {
+        headline: "Your clipboard changed while capturing or pasting. Try again.",
         detail: err.detail,
         nextStep: "retry",
       };

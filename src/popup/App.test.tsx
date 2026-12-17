@@ -169,6 +169,120 @@ describe("PopupApp integration", () => {
     );
   });
 
+  it("uses disclosure semantics for picker actions and labels the custom instruction input", async () => {
+    render(<PopupApp />);
+    emitReady("Draft sentence.");
+
+    const improveBtn = screen.getByRole("button", { name: /Improve/i });
+    expect(improveBtn).not.toHaveAttribute("aria-pressed");
+
+    const toneBtn = screen.getByRole("button", { name: /Tone/i });
+    expect(toneBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toneBtn, { detail: 1 });
+    expect(toneBtn).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toneBtn, { detail: 1 });
+    expect(toneBtn).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.keyDown(window, { key: "6" });
+    expect(screen.getByLabelText("Custom instruction")).toBeInTheDocument();
+  });
+
+  it("hides paste/refine actions for a whitespace-only edited result and closes on Enter", async () => {
+    render(<PopupApp />);
+    emitReady("Original sentence.");
+    fireEvent.keyDown(window, { key: "1" });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "Improved sentence.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: null,
+        elapsedMs: 300,
+        unchanged: false,
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }), { detail: 1 });
+    fireEvent.change(screen.getByLabelText("Edit AI result"), { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }), { detail: 1 });
+    expect(screen.queryByRole("button", { name: /Replace/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Shorter" })).not.toBeInTheDocument();
+    // Edit remains available as a recovery path even when the result is blank.
+    expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(mocks.acceptPopupResult).not.toHaveBeenCalled();
+    expect(mocks.dismissPopup).toHaveBeenCalledWith(true);
+  });
+
+  it("after copied_fallback hides Replace, shows the notice, and closes on Enter without a second accept", async () => {
+    mocks.acceptPopupResult.mockResolvedValue({ outcome: "copied_fallback" });
+    render(<PopupApp />);
+    emitReady("Original sentence.");
+    fireEvent.keyDown(window, { key: "1" });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: mocks.lastRequestId,
+        text: "Improved sentence.",
+        modelUsed: "gpt-4.1-mini",
+        costUsd: null,
+        elapsedMs: 300,
+        unchanged: false,
+      });
+    });
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() =>
+      expect(screen.getByText(/copied to your clipboard instead/i)).toBeInTheDocument(),
+    );
+    expect(mocks.acceptPopupResult).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /Replace/i })).not.toBeInTheDocument();
+
+    // A second Enter closes the popup (as the hint says) and never calls accept again.
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(mocks.acceptPopupResult).toHaveBeenCalledTimes(1);
+    expect(mocks.dismissPopup).toHaveBeenCalledWith(true);
+  });
+
+  it("clears stale lint cards and shows a failure message when linting fails in the popup", async () => {
+    let calls = 0;
+    mocks.lintText.mockImplementation((_text: string, reqId: number) => {
+      calls += 1;
+      if (calls === 1) {
+        return Promise.resolve({
+          requestId: reqId,
+          english: true,
+          lints: [
+            {
+              id: "l1",
+              start: 0,
+              end: 3,
+              flagged: "Teh",
+              category: "spelling",
+              kind: "Spelling",
+              ruleName: "SpellCheck",
+              message: "Typo",
+              suggestions: [{ label: "The", replacement: "The" }],
+            },
+          ],
+        });
+      }
+      return Promise.reject(new Error("lint failed"));
+    });
+
+    render(<PopupApp />);
+    emitReady("Teh cat.");
+    const fixBtn = await screen.findByRole("button", { name: "The" });
+    fireEvent.click(fixBtn, { detail: 1 });
+
+    await waitFor(() =>
+      expect(screen.getByText("Couldn't check grammar right now.")).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("button", { name: "The" })).not.toBeInTheDocument();
+  });
+
   it("stops an active stream on first Escape and only dismisses on second Escape", async () => {
     render(<PopupApp />);
     emitReady("Draft sentence.");

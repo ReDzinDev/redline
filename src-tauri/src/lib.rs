@@ -52,6 +52,9 @@ pub struct AppState {
     /// Re-entrancy guard for `accept_popup_result` so a double Enter/click cannot start a
     /// second paste while the first accept is still in flight.
     pub popup_accepting: AtomicBool,
+    /// Re-entrancy guard for `open_in_editor` so Ctrl+E key-repeat/double-click cannot overlap
+    /// draft stash + live-event emission with a stale `source_app: None` draft.
+    pub open_editor_in_progress: AtomicBool,
     pub popup: Mutex<PopupLifecycle>,
     pub session_counter: AtomicU64,
     pub active_capture: Mutex<Option<ActiveCapture>>,
@@ -510,6 +513,7 @@ pub fn run() {
                 quitting: AtomicBool::new(false),
                 hotkey_paused: AtomicBool::new(false),
                 popup_accepting: AtomicBool::new(false),
+                open_editor_in_progress: AtomicBool::new(false),
                 popup: Mutex::new(PopupLifecycle::default()),
                 session_counter: AtomicU64::new(0),
                 active_capture: Mutex::new(None),
@@ -567,5 +571,19 @@ mod tests {
         assert!(validate_hotkey_shortcut("A").is_err());
         assert!(validate_hotkey_shortcut("Enter").is_err());
         assert!(validate_hotkey_shortcut("Ctrl+NotARealKeyName").is_err());
+    }
+
+    #[test]
+    fn updater_config_requires_signed_version_and_parses_in_plugin_schema() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("valid tauri.conf.json");
+        let updater = conf
+            .pointer("/plugins/updater")
+            .expect("plugins.updater config present");
+        let parsed: tauri_plugin_updater::Config =
+            serde_json::from_value(updater.clone()).expect("updater config matches plugin schema");
+        assert!(parsed.require_signed_version);
+        assert!(!parsed.pubkey.is_empty());
+        assert!(!parsed.endpoints.is_empty());
     }
 }

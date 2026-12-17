@@ -13,10 +13,10 @@ use crate::dto::{AcceptHistoryMetaDto, AcceptResultDto, ApiErrorDto, PendingEdit
 use crate::history::NewHistoryEntry;
 use crate::windows_mgr;
 
-/// Releases `AppState::popup_accepting` when an accept command returns (success or error).
-struct AcceptGuard<'a>(&'a AtomicBool);
+/// Releases a re-entrancy flag when a command returns (success or error).
+struct FlagGuard<'a>(&'a AtomicBool);
 
-impl Drop for AcceptGuard<'_> {
+impl Drop for FlagGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
@@ -35,6 +35,19 @@ fn claim_capture(
         Some(c) if c.session_id == session_id => guard.take(),
         _ => None,
     }
+}
+
+/// Always stores a draft for the main window, even when the window already exists: the renderer
+/// may not have registered its `editor:load-draft` listener yet, in which case it picks the draft
+/// up via `take_editor_draft` once ready. The frontend consumes the stash after handling the
+/// live event so the same draft is not replayed on a later cold open.
+fn stash_editor_draft(
+    slot: &std::sync::Mutex<Option<PendingEditorDraft>>,
+    draft: &PendingEditorDraft,
+) {
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(draft.clone());
 }
 
 /// Rejects results that would paste nothing (for example an AI result edited down to blank).
@@ -57,22 +70,23 @@ fn restore_capture_after_failed_accept(
     capture: ActiveCapture,
     session_id: u64,
 ) {
-    let still_current_session = state.session_counter.load(Ordering::SeqCst) == session_id;
-    let popup_hidden = state
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_hidden();
-    if !still_current_session || !popup_hidden {
-        return;
-    }
-
+    // Hold the active-capture lock across the session/hidden checks and the insert. A new hotkey
+    // session clears active_capture before rotating session_counter and showing the popup, so it
+    // either finishes first (and we see a mismatch / non-hidden phase) or waits for us and clears
+    // the restored capture immediately afterwards. `reshow_popup_for_notice` also refuses to run
+    // unless the phase is still Hidden, preventing focus theft from a newer capture session.
     let restored = {
         let mut active = state
             .active_capture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.is_none() {
+        let still_current_session = state.session_counter.load(Ordering::SeqCst) == session_id;
+        let popup_hidden = state
+            .popup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_hidden();
+        if still_current_session && popup_hidden && active.is_none() {
             *active = Some(capture);
             true
         } else {
@@ -170,7 +184,7 @@ pub async fn accept_popup_result(
             Some("A paste is already in progress.".to_string()),
         ));
     }
-    let _accept_guard = AcceptGuard(&state.popup_accepting);
+    let _accept_guard = FlagGuard(&state.popup_accepting);
 
     validate_accept_text(&text)?;
 
@@ -335,6 +349,13 @@ pub async fn open_in_editor(
     text: Option<String>,
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
+    // Ignore overlapping invocations (Ctrl+E key-repeat, double-click): the second call must not
+    // observe an already-consumed active capture and overwrite the stash with source_app: None.
+    if state.open_editor_in_progress.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let _open_editor_guard = FlagGuard(&state.open_editor_in_progress);
+
     crate::cancel_inflight(&state, WINDOW_POPUP);
 
     let source_app = state
@@ -361,11 +382,8 @@ pub async fn open_in_editor(
     };
 
     let main_already_open = app.get_webview_window(WINDOW_MAIN).is_some();
-    if !main_already_open {
-        *state
-            .pending_editor_draft
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = draft.clone();
+    if let Some(payload) = draft.as_ref() {
+        stash_editor_draft(&state.pending_editor_draft, payload);
     }
 
     windows_mgr::open_main_on_tab(&app, "write")
@@ -478,19 +496,47 @@ mod tests {
     }
 
     #[test]
-    fn accept_guard_blocks_reentry_and_releases_on_drop() {
+    fn editor_draft_is_always_stashed_and_overwrites_previous_pending_draft() {
+        let slot = std::sync::Mutex::new(None);
+        let first = PendingEditorDraft {
+            text: "first draft".to_string(),
+            source_app: Some("notepad.exe".to_string()),
+        };
+        let second = PendingEditorDraft {
+            text: "second draft".to_string(),
+            source_app: Some("chrome.exe".to_string()),
+        };
+        stash_editor_draft(&slot, &first);
+        assert_eq!(
+            slot.lock().expect("slot").as_ref().map(|d| d.text.as_str()),
+            Some("first draft")
+        );
+        stash_editor_draft(&slot, &second);
+        let stashed = slot.lock().expect("slot");
+        assert_eq!(
+            stashed.as_ref().map(|d| d.text.as_str()),
+            Some("second draft")
+        );
+        assert_eq!(
+            stashed.as_ref().and_then(|d| d.source_app.as_deref()),
+            Some("chrome.exe")
+        );
+    }
+
+    #[test]
+    fn reentrancy_guard_blocks_second_caller_and_releases_on_drop() {
         let flag = AtomicBool::new(false);
-        assert!(!flag.swap(true, Ordering::SeqCst), "first accept enters");
+        assert!(!flag.swap(true, Ordering::SeqCst), "first caller enters");
         {
-            let _guard = AcceptGuard(&flag);
+            let _guard = FlagGuard(&flag);
             assert!(
                 flag.swap(true, Ordering::SeqCst),
-                "second accept must be blocked"
+                "second caller must be blocked while the first runs"
             );
         }
         assert!(
             !flag.load(Ordering::SeqCst),
-            "guard releases when accept returns"
+            "guard releases when caller returns"
         );
     }
 }

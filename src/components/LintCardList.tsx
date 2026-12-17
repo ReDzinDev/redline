@@ -5,6 +5,7 @@ import { MESSAGES } from "../lib/messages";
 interface LintCardListProps {
   loading: boolean;
   english: boolean;
+  checkFailed?: boolean;
   lints: LintDto[];
   ignoredIds: ReadonlySet<string>;
   canUndo: boolean;
@@ -23,6 +24,7 @@ interface LintCardListProps {
 export function LintCardList({
   loading,
   english,
+  checkFailed = false,
   lints,
   ignoredIds,
   canUndo,
@@ -60,7 +62,7 @@ export function LintCardList({
     return <p className="text-xs text-ink-muted">{MESSAGES.grammar.englishOnly}</p>;
   }
 
-  if (visible.length === 0 && !canUndo) {
+  if (visible.length === 0 && !canUndo && !checkFailed) {
     return null;
   }
 
@@ -68,10 +70,15 @@ export function LintCardList({
     <section aria-label={MESSAGES.grammar.sectionLabel} className="shrink-0 space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="text-2xs font-medium text-ink-secondary">
+          <span
+            role={checkFailed && visible.length === 0 ? "status" : undefined}
+            className="text-2xs font-medium text-ink-secondary"
+          >
             {visible.length > 0
               ? MESSAGES.grammar.issuesCount(visible.length + overflowCount)
-              : MESSAGES.grammar.noIssues}
+              : checkFailed
+                ? MESSAGES.grammar.checkFailed
+                : MESSAGES.grammar.noIssues}
           </span>
           {onToggleCollapse && visible.length > 0 && (
             <button

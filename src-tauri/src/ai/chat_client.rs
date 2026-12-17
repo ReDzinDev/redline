@@ -403,7 +403,7 @@ impl Provider for ChatClient {
                         })?
                 {
                     let feed_status = parser.feed(&chunk, &mut on_delta)?;
-                    if feed_status.saw_data {
+                    if feed_status.saw_frame {
                         last_data_at = Instant::now();
                     } else if last_data_at.elapsed() > self.idle_timeout {
                         return Err(AiError::TimeoutOrNetwork {
@@ -429,7 +429,7 @@ impl Provider for ChatClient {
                         })?
                 {
                     let feed_status = parser.feed(&chunk, &mut on_delta)?;
-                    if feed_status.saw_data {
+                    if feed_status.saw_frame {
                         last_data_at = Instant::now();
                     } else if last_data_at.elapsed() > self.idle_timeout {
                         return Err(AiError::TimeoutOrNetwork {
@@ -868,10 +868,35 @@ mod tests {
         );
     }
 
+    /// Reads the whole HTTP request, body included: closing a socket with unread data can reset
+    /// the connection on Windows before the client reads the response.
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut request_len = None;
+        while request_len.is_none_or(|len| request.len() < len) {
+            let n = stream.read(&mut buf).expect("read");
+            assert!(n > 0, "client closed the connection mid-request");
+            request.extend_from_slice(&buf[..n]);
+            if request_len.is_none()
+                && let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let body_len = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse::<usize>().expect("content-length"));
+                request_len = Some(end + 4 + body_len);
+            }
+        }
+    }
+
     /// Serves `responses` in order on 127.0.0.1, one per connection, then stops.
     /// Returns the base URL and a handle yielding how many requests were answered.
     fn mock_server(responses: Vec<String>) -> (String, std::thread::JoinHandle<usize>) {
-        use std::io::{Read, Write};
+        use std::io::Write;
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -886,26 +911,7 @@ mod tests {
                     continue;
                 };
                 stream.set_nonblocking(false).expect("blocking");
-                // Reads the whole request, body included: closing a socket with unread data
-                // can reset the connection on Windows before the client reads the response.
-                let mut request = Vec::new();
-                let mut buf = [0u8; 1024];
-                let mut request_len = None;
-                while request_len.is_none_or(|len| request.len() < len) {
-                    let n = stream.read(&mut buf).expect("read");
-                    assert!(n > 0, "client closed the connection mid-request");
-                    request.extend_from_slice(&buf[..n]);
-                    if request_len.is_none()
-                        && let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                        let body_len = headers
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .map_or(0, |v| v.trim().parse::<usize>().expect("content-length"));
-                        request_len = Some(end + 4 + body_len);
-                    }
-                }
+                read_http_request(&mut stream);
                 let response = responses.get(served).expect("unexpected extra request");
                 stream.write_all(response.as_bytes()).expect("write");
                 served += 1;
@@ -1014,6 +1020,63 @@ mod tests {
         assert_eq!(completion.text, "Hi");
         assert_eq!(streamed, "Hi");
         assert_eq!(server.join().expect("server"), 2);
+    }
+
+    #[test]
+    fn reasoning_only_frames_reset_the_idle_timeout() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.set_nonblocking(false).expect("blocking");
+            read_http_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .expect("write headers");
+            for _ in 0..5 {
+                stream
+                    .write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n\n",
+                    )
+                    .expect("write reasoning");
+                stream.flush().expect("flush");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            stream
+                .write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"Ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+                .expect("write final");
+            stream.flush().expect("flush");
+        });
+        let client = ChatClient {
+            client: reqwest::Client::new(),
+            provider: ProviderKind::OpenRouter,
+            wire_format: WireFormat::OpenAiCompat,
+            base_url,
+            auth: AuthHeader::Bearer("test-key".to_string()),
+            extra_headers: Vec::new(),
+            extra_body: Map::new(),
+            // Total reasoning stream (5 x 100 ms) exceeds this, but each frame arrives inside it.
+            idle_timeout: Duration::from_millis(300),
+        };
+        let req = ChatRequest {
+            model: "test/reasoning".to_string(),
+            system: "sys".to_string(),
+            user: "usr".to_string(),
+            max_tokens: 64,
+            reasoning: ReasoningMode::Omit,
+        };
+
+        let completion = tauri::async_runtime::block_on(client.stream(req, |_| {}))
+            .expect("reasoning-only frames must keep the stream alive");
+        assert_eq!(completion.text, "Ok");
+        assert!(completion.complete);
+        server.join().expect("server");
     }
 
     #[test]

@@ -72,9 +72,15 @@ pub enum ClipboardError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelayedPasteOutcome {
-    Pasted { rendered: bool },
+    Pasted {
+        rendered: bool,
+    },
     FocusLost,
     Cancelled,
+    /// Another application took clipboard ownership before the target rendered the delayed text.
+    /// The snapshot was disarmed to preserve that newer clipboard data; callers must NOT write a
+    /// copy fallback (which would empty the clipboard again).
+    ClipboardTaken,
 }
 
 /// Pure decision function for which clipboard formats are safe and useful to snapshot/restore.
@@ -248,6 +254,11 @@ struct SavedFormat {
 pub struct ClipboardSnapshot {
     formats: Vec<SavedFormat>,
     restored_or_disarmed: bool,
+    /// Clipboard sequence number observed while the snapshot was captured.
+    captured_sequence: u32,
+    /// When set, restoring only happens if `GetClipboardSequenceNumber()` still equals this value
+    /// (checked while holding `OpenClipboard`), preserving newer data written by another app.
+    expected_sequence: Option<u32>,
 }
 
 impl ClipboardSnapshot {
@@ -302,25 +313,62 @@ impl ClipboardSnapshot {
             });
         }
 
+        let captured_sequence = sequence_number();
         Ok(Self {
             formats,
             restored_or_disarmed: false,
+            captured_sequence,
+            // If dropped before any explicit restore, only put the snapshot back when the
+            // clipboard is still unchanged since capture (never clobber a newer app copy).
+            expected_sequence: Some(captured_sequence),
         })
     }
 
-    pub fn restore(mut self) -> Result<(), ClipboardError> {
-        let res = self.restore_inner();
-        self.restored_or_disarmed = true;
-        res
+    pub fn captured_sequence(&self) -> u32 {
+        self.captured_sequence
     }
 
-    /// Prevents `Drop` from overwriting the clipboard (used if another app took ownership).
+    /// Restores the snapshot only while the clipboard sequence still equals `expected_sequence`.
+    /// Returns `Ok(true)` when restored, `Ok(false)` when skipped because another app changed the
+    /// clipboard (snapshot is disarmed in that case). On error the snapshot stays armed so `Drop`
+    /// retries the same guarded restore.
+    pub fn restore_if_sequence(mut self, expected_sequence: u32) -> Result<bool, ClipboardError> {
+        self.expected_sequence = Some(expected_sequence);
+        match self.restore_inner() {
+            Ok(restored) => {
+                self.restored_or_disarmed = true;
+                Ok(restored)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Prevents `Drop` from overwriting the clipboard (used if another app took ownership or if
+    /// fallible setup has not modified the clipboard yet).
     pub fn disarm(&mut self) {
         self.restored_or_disarmed = true;
     }
 
-    fn restore_inner(&self) -> Result<(), ClipboardError> {
+    /// Re-enables automatic `Drop` restore after the clipboard has actually been emptied/owned,
+    /// guarded by `expected_sequence` (the sequence number of our current clipboard state).
+    pub fn arm(&mut self, expected_sequence: u32) {
+        self.restored_or_disarmed = false;
+        self.expected_sequence = Some(expected_sequence);
+    }
+
+    /// Returns `Ok(true)` when restored, `Ok(false)` when skipped because the clipboard sequence
+    /// changed since `expected_sequence`.
+    fn restore_inner(&self) -> Result<bool, ClipboardError> {
         let _guard = open_clipboard_with_retry(None)?;
+        if let Some(expected) = self.expected_sequence {
+            let current = sequence_number();
+            if !restore_sequence_matches(Some(expected), current) {
+                log::debug!(
+                    "skipping clipboard restore: sequence changed (expected={expected} current={current})"
+                );
+                return Ok(false);
+            }
+        }
         // SAFETY: Clipboard is open; EmptyClipboard clears before restoring saved formats.
         unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Os(e.to_string()))?;
 
@@ -335,16 +383,17 @@ impl ClipboardSnapshot {
 
         // Mark restore invisible to Win+V so restoring the original clipboard doesn't duplicate it.
         unsafe { write_exclusion_markers() };
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Drop for ClipboardSnapshot {
     fn drop(&mut self) {
-        if !self.restored_or_disarmed
-            && let Err(err) = self.restore_inner()
-        {
-            log::warn!("failed to restore clipboard on drop: {err}");
+        if !self.restored_or_disarmed {
+            match self.restore_inner() {
+                Ok(true) | Ok(false) => {}
+                Err(err) => log::warn!("failed to restore clipboard on drop: {err}"),
+            }
         }
     }
 }
@@ -354,48 +403,100 @@ pub fn sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// A guarded restore only runs while the clipboard sequence still matches what we expect
+/// (or when no guard was requested, e.g. a manually unguarded restore).
+fn restore_sequence_matches(expected: Option<u32>, current: u32) -> bool {
+    expected.is_none_or(|seq| seq == current)
+}
+
+/// Maps the final delayed-paste state to the outcome returned to `run_paste`. A non-rendered
+/// paste whose restore was skipped (`ClipboardTaken`) must never be reported as a plain
+/// `Pasted { rendered: false }`, because callers would then write a fallback copy and clobber the
+/// other app's newer clipboard content.
+fn delayed_paste_outcome(
+    rendered: bool,
+    cancelled: bool,
+    restore_skipped: bool,
+) -> DelayedPasteOutcome {
+    if rendered {
+        DelayedPasteOutcome::Pasted { rendered: true }
+    } else if cancelled {
+        DelayedPasteOutcome::Cancelled
+    } else if restore_skipped {
+        DelayedPasteOutcome::ClipboardTaken
+    } else {
+        DelayedPasteOutcome::Pasted { rendered: false }
+    }
+}
+
+/// Returns the current clipboard sequence while `owner` still owns the clipboard, or `None` if
+/// another app took ownership. The before/after check avoids pairing our owner check with a
+/// sequence read taken after a concurrent copy.
+fn clipboard_sequence_if_owned_by(owner: HWND) -> Option<u32> {
+    for _ in 0..4 {
+        let before = sequence_number();
+        if unsafe { GetClipboardOwner() }.ok() != Some(owner) {
+            return None;
+        }
+        let after = sequence_number();
+        if before == after {
+            return Some(after);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardTextRead {
+    pub text: Option<String>,
+    pub too_large: bool,
+    /// Clipboard sequence number observed while still holding `OpenClipboard` after reading.
+    pub sequence: u32,
+}
+
 /// Reads `CF_UNICODETEXT` from the clipboard with retry, bounding decoded length to `max_chars`
-/// so an oversized clipboard payload cannot trigger an OOM abort while `ClipboardSnapshot` is live.
-pub fn read_unicode_text(max_chars: usize) -> Result<Option<String>, ClipboardError> {
+/// so an oversized clipboard payload cannot trigger an OOM abort while `ClipboardSnapshot` is
+/// live. Returns the clipboard sequence number observed while the clipboard is still open so
+/// callers can restore the snapshot only if no other app has replaced the clipboard since.
+pub fn read_unicode_text(max_chars: usize) -> Result<ClipboardTextRead, ClipboardError> {
     let _guard = open_clipboard_with_retry(None)?;
-    let Ok(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT) }) else {
-        return Ok(None);
-    };
-    if handle.0.is_null() {
-        return Ok(None);
+    let mut text = None;
+    let mut too_large = false;
+
+    if let Ok(handle) = unsafe { GetClipboardData(CF_UNICODETEXT) }
+        && !handle.0.is_null()
+    {
+        let hglobal = HGLOBAL(handle.0);
+        if unsafe { GlobalFlags(hglobal) } != GMEM_INVALID_HANDLE {
+            let byte_len = unsafe { GlobalSize(hglobal) };
+            if byte_len >= 2 {
+                // Worst-case UTF-16 length for `max_chars + 1` Unicode scalar values (all pairs).
+                let max_u16_units = max_chars.saturating_add(1).saturating_mul(2);
+                let total_units = byte_len / 2;
+                let inspect_units = total_units.min(max_u16_units.saturating_add(1));
+
+                let ptr = unsafe { GlobalLock(hglobal) };
+                if !ptr.is_null() {
+                    let u16_slice =
+                        unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), inspect_units) };
+                    let nul_pos = u16_slice.iter().position(|&c| c == 0);
+                    match nul_pos {
+                        Some(pos) => text = Some(String::from_utf16_lossy(&u16_slice[..pos])),
+                        None if total_units > max_u16_units => too_large = true,
+                        None => text = Some(String::from_utf16_lossy(u16_slice)),
+                    }
+                    let _ = unsafe { GlobalUnlock(hglobal) };
+                }
+            }
+        }
     }
 
-    let hglobal = HGLOBAL(handle.0);
-    if unsafe { GlobalFlags(hglobal) } == GMEM_INVALID_HANDLE {
-        return Ok(None);
-    }
-    let byte_len = unsafe { GlobalSize(hglobal) };
-    if byte_len < 2 {
-        return Ok(None);
-    }
-
-    // Worst-case UTF-16 length for `max_chars + 1` Unicode scalar values (all surrogate pairs).
-    let max_u16_units = max_chars.saturating_add(1).saturating_mul(2);
-    let total_units = byte_len / 2;
-    let inspect_units = total_units.min(max_u16_units.saturating_add(1));
-
-    let ptr = unsafe { GlobalLock(hglobal) };
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    let u16_slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), inspect_units) };
-    let nul_pos = u16_slice.iter().position(|&c| c == 0);
-
-    let result = match nul_pos {
-        Some(pos) => Ok(Some(String::from_utf16_lossy(&u16_slice[..pos]))),
-        None if total_units > max_u16_units => Err(ClipboardError::TooLarge {
-            char_count: max_chars.saturating_add(1),
-        }),
-        None => Ok(Some(String::from_utf16_lossy(u16_slice))),
-    };
-
-    let _ = unsafe { GlobalUnlock(hglobal) };
-    result
+    let sequence = sequence_number();
+    Ok(ClipboardTextRead {
+        text,
+        too_large,
+        sequence,
+    })
 }
 
 /// Writes plain Unicode text to the clipboard as a normal user copy (visible in Win+V history).
@@ -573,7 +674,9 @@ fn ensure_paste_window_class() -> Result<HINSTANCE, ClipboardError> {
 ///    and `cancelled` is false immediately before sending `Ctrl+V`.
 /// 4. Waits for the target app to pull `WM_RENDERFORMAT` (up to 1 s cap).
 /// 5. Detaches/destroys the paste window and restores the original clipboard snapshot immediately
-///    afterward (unless another app took clipboard ownership in the meantime).
+///    afterward (unless another app took clipboard ownership or changed it in the meantime). If
+///    ownership was taken before the target rendered the text, returns `ClipboardTaken` so
+///    callers never write a copy fallback over the newer clipboard data.
 pub fn paste_with_delayed_rendering(
     text: &str,
     expected_target: (isize, u32),
@@ -582,9 +685,11 @@ pub fn paste_with_delayed_rendering(
     // Drop order is LIFO: `msg_window` drops first (detaching GWLP_USERDATA & destroying HWND),
     // then `state`, then `snapshot` (calling EmptyClipboard safely with no live paste_wndproc).
     let mut snapshot = ClipboardSnapshot::capture()?;
+    let captured_sequence = snapshot.captured_sequence();
+    // Until EmptyClipboard actually runs below, fallible setup errors must not restore (and thus
+    // clobber) whatever the clipboard currently holds. Re-arm immediately after we take ownership.
+    snapshot.disarm();
     if cancelled.load(Ordering::SeqCst) {
-        // Snapshot has not modified the clipboard yet; disarm so newer user copies are not clobbered.
-        snapshot.disarm();
         return Ok(DelayedPasteOutcome::Cancelled);
     }
     let hinstance = ensure_paste_window_class()?;
@@ -600,9 +705,17 @@ pub fn paste_with_delayed_rendering(
     let msg_hwnd = msg_window.hwnd();
 
     // Set delayed-rendered CF_UNICODETEXT + Win+V exclusion markers while owning the clipboard.
-    {
+    let owned_sequence = {
         let _guard = open_clipboard_with_retry(Some(msg_hwnd))?;
+        // If another app copied after our snapshot, do not empty its newer clipboard content;
+        // leaving it intact means there is nothing we can later restore over safely.
+        if sequence_number() != captured_sequence {
+            return Ok(DelayedPasteOutcome::ClipboardTaken);
+        }
         unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Os(e.to_string()))?;
+        // The previous clipboard contents are gone now, so from here on any error/unwind must
+        // restore the snapshot via Drop.
+        snapshot.arm(sequence_number());
         // NULL handle registers delayed rendering; Windows returns NULL even on success,
         // so clear last error first and treat ERROR_SUCCESS (S_OK) as success.
         unsafe { SetLastError(ERROR_SUCCESS) };
@@ -612,7 +725,10 @@ pub fn paste_with_delayed_rendering(
             return Err(ClipboardError::Os(err.to_string()));
         }
         unsafe { write_exclusion_markers() };
-    }
+        let owned = sequence_number();
+        snapshot.arm(owned);
+        owned
+    };
 
     input::wait_for_modifiers_released(PASTE_MODIFIER_WAIT_TIMEOUT);
 
@@ -623,17 +739,24 @@ pub fn paste_with_delayed_rendering(
     if was_cancelled || !target_still_fg {
         let still_owner = unsafe { GetClipboardOwner() }.ok() == Some(msg_hwnd);
         drop(msg_window);
-        if still_owner {
-            if let Err(err) = snapshot.restore() {
-                log::warn!("failed to restore clipboard after aborted paste: {err}");
+        if was_cancelled {
+            if still_owner {
+                if let Err(err) = snapshot.restore_if_sequence(owned_sequence) {
+                    log::warn!("failed to restore clipboard after cancelled paste: {err}");
+                }
+            } else {
+                snapshot.disarm();
             }
-        } else {
-            snapshot.disarm();
+            return Ok(DelayedPasteOutcome::Cancelled);
         }
-        return Ok(if was_cancelled {
-            DelayedPasteOutcome::Cancelled
-        } else {
-            DelayedPasteOutcome::FocusLost
+        if !still_owner {
+            snapshot.disarm();
+            return Ok(DelayedPasteOutcome::ClipboardTaken);
+        }
+        // If another app copied between dropping our window and restoring, keep that newer data.
+        return Ok(match snapshot.restore_if_sequence(owned_sequence) {
+            Ok(true) | Err(_) => DelayedPasteOutcome::FocusLost,
+            Ok(false) => DelayedPasteOutcome::ClipboardTaken,
         });
     }
 
@@ -686,27 +809,89 @@ pub fn paste_with_delayed_rendering(
 
     let rendered = state.rendered.get();
     let ownership_lost = state.ownership_lost.get();
+    let cancelled_mid = cancelled.load(Ordering::SeqCst);
+    let owned_before_drop = if ownership_lost {
+        None
+    } else {
+        clipboard_sequence_if_owned_by(msg_hwnd)
+    };
     log::debug!(
-        "paste_with_delayed_rendering finished: rendered={rendered} ownership_lost={ownership_lost} elapsed_ms={}",
+        "paste_with_delayed_rendering finished: rendered={rendered} ownership_lost={ownership_lost} cancelled={cancelled_mid} elapsed_ms={}",
         start.elapsed().as_millis()
     );
 
     // Explicitly detach and destroy the paste window BEFORE restoring the snapshot.
     drop(msg_window);
 
-    if ownership_lost {
-        // Another application wrote to the clipboard while we were waiting — do not clobber it.
+    let restore_skipped = if let Some(expected) = owned_before_drop {
+        matches!(snapshot.restore_if_sequence(expected), Ok(false))
+    } else {
+        // Another application took clipboard ownership while we waited — do not clobber it.
         snapshot.disarm();
-    } else if let Err(err) = snapshot.restore() {
-        log::warn!("failed to restore clipboard after paste: {err}");
-    }
+        true
+    };
 
-    Ok(DelayedPasteOutcome::Pasted { rendered })
+    Ok(delayed_paste_outcome(
+        rendered,
+        cancelled_mid,
+        restore_skipped,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_arm_and_disarm_control_drop_restore() {
+        // Starts disarmed so Drop during unwinding cannot touch the real system clipboard.
+        let mut snapshot = ClipboardSnapshot {
+            formats: Vec::new(),
+            restored_or_disarmed: true,
+            captured_sequence: 0,
+            expected_sequence: None,
+        };
+        assert_eq!(snapshot.captured_sequence(), 0);
+        snapshot.arm(7);
+        assert!(!snapshot.restored_or_disarmed);
+        assert_eq!(snapshot.expected_sequence, Some(7));
+        snapshot.disarm();
+        assert!(snapshot.restored_or_disarmed);
+    }
+
+    #[test]
+    fn guarded_restore_skips_when_sequence_changed() {
+        assert!(restore_sequence_matches(None, 42));
+        assert!(restore_sequence_matches(Some(42), 42));
+        assert!(!restore_sequence_matches(Some(42), 43));
+    }
+
+    #[test]
+    fn delayed_paste_never_requests_fallback_when_clipboard_was_taken_or_cancelled() {
+        // Critical: a non-rendered paste that skipped restore must report ClipboardTaken so
+        // run_paste does not write a fallback copy over another app's newer clipboard.
+        assert_eq!(
+            delayed_paste_outcome(false, false, true),
+            DelayedPasteOutcome::ClipboardTaken
+        );
+        assert_eq!(
+            delayed_paste_outcome(false, false, false),
+            DelayedPasteOutcome::Pasted { rendered: false }
+        );
+        assert_eq!(
+            delayed_paste_outcome(false, true, false),
+            DelayedPasteOutcome::Cancelled
+        );
+        assert_eq!(
+            delayed_paste_outcome(false, true, true),
+            DelayedPasteOutcome::Cancelled
+        );
+        // A rendered paste is a real success even if restore was skipped/cancelled afterwards.
+        assert_eq!(
+            delayed_paste_outcome(true, true, true),
+            DelayedPasteOutcome::Pasted { rendered: true }
+        );
+    }
 
     #[test]
     fn keeps_standard_text_image_and_file_formats() {

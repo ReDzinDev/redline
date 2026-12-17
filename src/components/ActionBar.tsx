@@ -34,11 +34,20 @@ export function ActionBar({
             activeKind === item.kind ||
             (subMode === "tone" && item.kind === "change_tone") ||
             (subMode === "custom" && item.kind === "custom");
+          const expanded =
+            item.kind === "change_tone"
+              ? subMode === "tone"
+              : item.kind === "custom"
+                ? subMode === "custom"
+                : undefined;
           return (
             <button
               key={item.kind}
               type="button"
               disabled={disabled}
+              // Immediate commands are not toggles (no aria-pressed); Tone/Custom disclose a
+              // picker below, so expose their open state with aria-expanded instead.
+              aria-expanded={expanded}
               onClick={(e) => {
                 if (e.detail > 0) e.currentTarget.blur();
                 onSelectAction(item.kind);
@@ -98,6 +107,7 @@ export function ActionBar({
             <input
               type="text"
               autoFocus
+              aria-label={MESSAGES.a11y.customInstruction}
               value={customInput}
               onChange={(e) => onCustomInputChange(e.target.value)}
               placeholder={MESSAGES.popup.customPlaceholder}

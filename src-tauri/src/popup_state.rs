@@ -68,10 +68,17 @@ impl PopupLifecycle {
         }
     }
 
-    pub fn reshow_for_notice(&mut self, now: Instant) {
+    /// Shows a notice only if the popup is currently hidden. Returns false (leaving the phase
+    /// untouched) when another session has already started showing/capturing the popup, so a
+    /// failed-accept recovery cannot steal focus from a new hotkey session.
+    pub fn reshow_for_notice(&mut self, now: Instant) -> bool {
+        if self.phase != PopupPhase::Hidden {
+            return false;
+        }
         self.phase = PopupPhase::Visible;
         self.has_progress = false;
         self.activated_at = Some(now);
+        true
     }
 
     pub fn mark_minimized(&mut self) {
@@ -219,6 +226,27 @@ mod tests {
         );
         // A deferred blur does not change lifecycle state; it only re-checks later.
         assert_eq!(lc.phase(), PopupPhase::Visible);
+    }
+
+    #[test]
+    fn reshow_for_notice_is_ignored_unless_popup_is_hidden() {
+        let t0 = Instant::now();
+        let mut lc = PopupLifecycle::default();
+        assert!(lc.is_hidden());
+        assert!(lc.reshow_for_notice(t0));
+        assert!(lc.is_visible());
+
+        // Capturing or already-visible popup must not be hijacked by a stale notice recovery.
+        lc.begin_capture();
+        assert!(!lc.reshow_for_notice(t0 + Duration::from_millis(1)));
+        assert!(lc.is_capturing());
+        lc.activate_after_capture(t0 + Duration::from_millis(2));
+        assert!(!lc.reshow_for_notice(t0 + Duration::from_millis(3)));
+        assert!(!lc.is_minimized());
+
+        lc.hide();
+        assert!(lc.reshow_for_notice(t0 + Duration::from_millis(4)));
+        assert!(lc.is_visible());
     }
 
     #[test]

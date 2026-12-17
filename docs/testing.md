@@ -65,6 +65,7 @@ Test with OpenRouter, a direct provider (OpenAI / Anthropic / Gemini), or a loca
 - [ ] Verify all rows of **What Enter does**:
   - [ ] Streaming → Enter does nothing.
   - [ ] Error or cut-off result → Enter does nothing; Retry / Copy work.
+  - [ ] Complete AI result edited to empty → Enter closes without pasting.
   - [ ] Complete AI result (changed) → Enter pastes result and records History entry.
   - [ ] Complete AI result (unchanged, with Harper fixes already applied) → Enter pastes Harper-fixed text.
   - [ ] Complete AI result (unchanged, no Harper fixes) → Enter closes without pasting.
@@ -73,7 +74,7 @@ Test with OpenRouter, a direct provider (OpenAI / Anthropic / Gemini), or a loca
 - [ ] Press `Ctrl+E` after a completed AI rewrite → opens Write tab preloaded with the AI result.
 - [ ] Select > 12,000 characters (≤ 40,000) → shows `Too long for the popup.` + **Open in editor** preloaded with the captured text.
 - [ ] Browser shortcuts (`F5`, `Ctrl+R`, `Ctrl+F`, `Ctrl+P`, `Ctrl++`) do nothing inside the popup.
-- [ ] Closing the target app before pressing `Enter` copies the result and shows `Couldn't refocus the original app — copied to your clipboard instead (press Ctrl+V).`.
+- [ ] Closing the target app before pressing `Enter` copies the result and shows `Couldn't paste into the original app — copied to your clipboard instead (press Ctrl+V).`.
 
 ## Main Window, Tray & Settings Checklist
 

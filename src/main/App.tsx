@@ -13,6 +13,7 @@ import {
   type AppStatusDto,
   type MainTab,
   type ModelOptionDto,
+  type PendingEditorDraft,
   type ProviderKind,
   type SettingsDto,
 } from "../lib/ipc";
@@ -80,27 +81,35 @@ export function MainApp() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([getAppStatus(), getSettings(), takeEditorDraft(), takePendingMainTab()])
-      .then(async ([loadedStatus, loadedSettings, draft, pendingTab]) => {
+    let hasAppliedDraft = false;
+    const applyDraft = (draft: PendingEditorDraft | null) => {
+      if (!active || !draft) return;
+      hasAppliedDraft = true;
+      setEditorText(draft.text);
+      persistDraft(draft.text);
+      setEditorSourceApp(draft.sourceApp);
+      setDraftRevision((r) => r + 1);
+      navigateTab("write");
+    };
+
+    // Status/settings load first; startup routing happens before awaiting the model catalog so a
+    // live draft arriving during that await cannot be overwritten by older startup state.
+    Promise.all([getAppStatus(), getSettings(), takePendingMainTab()])
+      .then(async ([loadedStatus, loadedSettings, pendingTab]) => {
         if (!active) return;
         applyTheme(loadedSettings.theme);
         setStatus(loadedStatus);
         setSettings(loadedSettings);
+        if (!hasAppliedDraft) {
+          if (loadedStatus.hotkeyConflict) {
+            setActiveTab("settings");
+          } else if (pendingTab) {
+            setActiveTab(pendingTab);
+          }
+        }
         const loadedModels = await getCuratedModels(loadedSettings.provider).catch(() => []);
         if (!active) return;
         setModels(loadedModels);
-
-        if (draft) {
-          setEditorText(draft.text);
-          persistDraft(draft.text);
-          setEditorSourceApp(draft.sourceApp);
-          setDraftRevision((r) => r + 1);
-          setActiveTab("write");
-        } else if (loadedStatus.hotkeyConflict) {
-          setActiveTab("settings");
-        } else if (pendingTab) {
-          setActiveTab(pendingTab);
-        }
       })
       .catch(() => {});
 
@@ -117,17 +126,32 @@ export function MainApp() {
       })
       .catch(() => {});
 
-    listenEditorLoadDraft((draft) => {
-      setEditorText(draft.text);
-      persistDraft(draft.text);
-      setEditorSourceApp(draft.sourceApp);
-      setDraftRevision((r) => r + 1);
-      navigateTab("write");
+    // The Rust side always stashes the draft before emitting `editor:load-draft`; always read the
+    // latest stash (instead of also applying the event payload) so startup/live paths cannot
+    // double-apply or let an older draft win. The initial take after listener registration closes
+    // the cold-start race where the event fired before this listener existed.
+    listenEditorLoadDraft(() => {
+      takeEditorDraft()
+        .then(applyDraft)
+        .catch(() => {});
     })
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlistenDraft = fn;
+        takeEditorDraft()
+          .then(applyDraft)
+          .catch(() => {});
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) {
+          takeEditorDraft()
+            .then(applyDraft)
+            .catch(() => {});
+        }
+      });
 
     listenThemeChanged((theme) => {
       applyTheme(theme);
@@ -160,7 +184,7 @@ export function MainApp() {
     return <main className="h-full bg-canvas p-6 text-sm text-ink-muted" />;
   }
 
-  if (!status.welcomeCompleted && !status.hotkeyConflict) {
+  if (!status.welcomeCompleted && !status.hotkeyConflict && activeTab === "write") {
     return (
       <WelcomeView
         status={status}
