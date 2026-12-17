@@ -16,6 +16,14 @@ fn selection_range_count_within_limit(count: i32) -> bool {
     (1..=MAX_UIA_RANGES).contains(&count)
 }
 
+/// UIA `GetText(maxLength)` counts UTF-16 code units, while `max_chars` is a Unicode-scalar cap.
+/// Budgeting `(max_chars + 1) * 2` UTF-16 units holds at least `max_chars + 1` scalars worst case
+/// (all surrogate pairs), so a selection that fills the budget is reliably detected as too long
+/// instead of being truncated to a string that validates as under the limit.
+fn selection_unit_budget(max_chars: usize) -> usize {
+    max_chars.saturating_add(1).saturating_mul(2)
+}
+
 /// Initializes MTA COM on the current platform worker thread.
 /// Safe to call even if COM was already initialized on this thread.
 pub fn init_mta_com() {
@@ -70,7 +78,7 @@ impl UiaReader {
     /// into a heavier accessibility mode).
     pub fn read_focused_selection(&self, max_chars: usize) -> Option<String> {
         let uia = self.automation.as_ref()?;
-        let cap = max_chars.saturating_add(1);
+        let unit_budget = selection_unit_budget(max_chars);
 
         // SAFETY: Standard UIA COM calls on the focused element only.
         unsafe {
@@ -97,21 +105,27 @@ impl UiaReader {
                 return None;
             }
             let mut collected = String::new();
-            let mut collected_chars: usize = 0;
+            let mut collected_units: usize = 0;
 
             for i in 0..count {
-                let remaining = cap.saturating_sub(collected_chars);
-                if remaining == 0 {
+                let remaining_units = unit_budget.saturating_sub(collected_units);
+                if remaining_units == 0 {
                     break;
                 }
-                let max_len = i32::try_from(remaining).unwrap_or(i32::MAX);
-                if let Ok(range) = ranges.GetElement(i)
-                    && let Ok(bstr) = range.GetText(max_len)
-                {
-                    let part = bstr.to_string();
-                    collected_chars = collected_chars.saturating_add(part.chars().count());
-                    collected.push_str(&part);
-                }
+                let max_len = i32::try_from(remaining_units).unwrap_or(i32::MAX);
+                // Any range that fails to read makes the concatenation incomplete; fall back to
+                // clipboard capture instead of returning a partial selection.
+                let Ok(range) = ranges.GetElement(i) else {
+                    log::debug!("UIA GetElement({i}) failed; falling back to clipboard");
+                    return None;
+                };
+                let Ok(bstr) = range.GetText(max_len) else {
+                    log::debug!("UIA GetText failed for range {i}; falling back to clipboard");
+                    return None;
+                };
+                let units = bstr.len();
+                collected_units = collected_units.saturating_add(units);
+                collected.push_str(&bstr.to_string());
             }
 
             if collected.is_empty() {
@@ -134,5 +148,15 @@ mod tests {
         assert!(selection_range_count_within_limit(1));
         assert!(selection_range_count_within_limit(MAX_UIA_RANGES));
         assert!(!selection_range_count_within_limit(MAX_UIA_RANGES + 1));
+    }
+
+    #[test]
+    fn unit_budget_guarantees_more_than_max_scalars_when_filled() {
+        assert_eq!(selection_unit_budget(40_000), 80_002);
+        assert_eq!(selection_unit_budget(0), 2);
+        // Filling the unit budget always yields at least max_chars + 1 Unicode scalars.
+        let max_chars = 100;
+        let budget = selection_unit_budget(max_chars);
+        assert!(budget.div_ceil(2) > max_chars);
     }
 }

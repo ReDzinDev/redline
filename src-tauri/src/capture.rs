@@ -48,6 +48,8 @@ pub enum CaptureError {
     },
     #[error("clipboard is busy")]
     ClipboardBusy,
+    #[error("clipboard changed while capturing or pasting")]
+    ClipboardChanged,
     #[error("platform worker stopped")]
     WorkerUnavailable,
     #[error("capture failed: {0}")]
@@ -62,6 +64,7 @@ impl CaptureError {
             Self::ElevatedTarget => "elevated_target",
             Self::SelectionTooLong { .. } => "selection_too_long",
             Self::ClipboardBusy => "clipboard_busy",
+            Self::ClipboardChanged => "clipboard_changed",
             Self::WorkerUnavailable | Self::Failed(_) => "capture_failed",
         }
     }
@@ -370,7 +373,13 @@ fn run_capture(
         });
     }
 
-    let seq_before = clipboard::sequence_number();
+    let seq_before = snapshot.captured_sequence();
+    // Another app copied between our snapshot and synthetic Ctrl+C. Abort without touching the
+    // clipboard (and without restoring the stale snapshot over that newer content).
+    if clipboard::sequence_number() != seq_before {
+        snapshot.disarm();
+        return Err(CaptureError::ClipboardChanged);
+    }
 
     let use_ctrl_shift_c = focus::is_terminal_process(&target.process_name);
     input::send_copy(use_ctrl_shift_c);
@@ -388,18 +397,39 @@ fn run_capture(
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let read_res = if seq_changed && !cancel.load(Ordering::SeqCst) {
-        clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS).map_err(map_clip_err)
-    } else {
-        Ok(None)
-    };
+    let mut expected_restore_seq = seq_before;
+    let read_res: Option<Result<Option<String>, clipboard::ClipboardError>> =
+        if seq_changed && !cancel.load(Ordering::SeqCst) {
+            match clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS) {
+                Ok(read) => {
+                    expected_restore_seq = read.sequence;
+                    Some(if read.too_large {
+                        Err(clipboard::ClipboardError::TooLarge {
+                            char_count: EDITOR_MAX_INPUT_CHARS.saturating_add(1),
+                        })
+                    } else {
+                        Ok(read.text)
+                    })
+                }
+                Err(err) => Some(Err(err)),
+            }
+        } else {
+            None
+        };
 
-    // Always restore original clipboard immediately after reading, even on TooLarge error.
-    if let Err(err) = snapshot.restore() {
+    // Restore the original clipboard only while its sequence still matches the state we observed
+    // (the target copy we read, or the untouched snapshot if Ctrl+C produced no change). If
+    // another app replaced the clipboard meanwhile, `restore_if_sequence` skips and disarms so the
+    // newer content survives.
+    if let Err(err) = snapshot.restore_if_sequence(expected_restore_seq) {
         log::warn!("failed restoring clipboard after capture: {err}");
     }
 
-    let captured_text = read_res?;
+    let captured_text = match read_res {
+        Some(Ok(text)) => text,
+        Some(Err(err)) => return Err(map_clip_err(err)),
+        None => None,
+    };
     match captured_text {
         Some(text) if !text.is_empty() => validate_captured(target, text, CaptureMethod::Clipboard),
         _ => Err(CaptureError::NothingSelected),
@@ -496,6 +526,15 @@ fn run_paste(
         }
         clipboard::DelayedPasteOutcome::Cancelled => {
             Err(CaptureError::Failed("paste cancelled".to_string()))
+        }
+        clipboard::DelayedPasteOutcome::ClipboardTaken => {
+            // Another app copied while we were pasting; never empty its newer clipboard with a
+            // fallback copy. Surface the failure so the popup keeps the result visible.
+            log::warn!(
+                "clipboard was taken by another app during paste pid={}; not writing fallback copy",
+                target.pid
+            );
+            Err(CaptureError::ClipboardChanged)
         }
         clipboard::DelayedPasteOutcome::FocusLost => {
             log::warn!(

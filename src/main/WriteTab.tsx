@@ -107,6 +107,10 @@ export function WriteTab({
   const lintReqIdRef = useRef(0);
   const aiReqIdRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
+  const latestTextRef = useRef(text);
+  useEffect(() => {
+    latestTextRef.current = text;
+  }, [text]);
 
   useEffect(() => {
     return () => {
@@ -192,8 +196,11 @@ export function WriteTab({
   const lintMatchesText = lintState !== null && lintState.text === text && !overLimit;
   const effectiveLints = hasText && lintMatchesText ? lintState.lints : NO_LINTS;
   const effectiveEnglish = hasText && lintMatchesText ? lintState.english : true;
-  const effectiveLoading = hasText && !overLimit && lintLoading;
   const lintFailedForCurrentText = hasText && !overLimit && lintFailedText === text;
+  // Text changed since the last result (or has no result yet): the debounce is pending, so show
+  // "Checking…" instead of briefly claiming there are no grammar issues.
+  const lintPending = hasText && !overLimit && !lintMatchesText && !lintFailedForCurrentText;
+  const effectiveLoading = hasText && !overLimit && (lintLoading || lintPending);
   const { visible: visibleLints, fixableCount } = sliceVisibleCards(effectiveLints, ignoredIds);
 
   const runAction = useCallback((currentText: string, req: ActionRequestDto) => {
@@ -328,11 +335,12 @@ export function WriteTab({
       addDictionaryWord(word)
         .then((updated) => {
           onSettingsChange?.(updated);
-          triggerLintNow(text);
+          // Re-lint whatever text is current now, not the text captured when the button was clicked.
+          triggerLintNow(latestTextRef.current);
         })
         .catch(() => {});
     },
-    [onSettingsChange, text, triggerLintNow],
+    [onSettingsChange, triggerLintNow],
   );
 
   const handleDisableRule = useCallback(
@@ -340,11 +348,11 @@ export function WriteTab({
       toggleLintRule(ruleName, false)
         .then((updated) => {
           onSettingsChange?.(updated);
-          triggerLintNow(text);
+          triggerLintNow(latestTextRef.current);
         })
         .catch(() => {});
     },
-    [onSettingsChange, text, triggerLintNow],
+    [onSettingsChange, triggerLintNow],
   );
 
   const handleSelectCard = useCallback((lint: LintDto) => {
@@ -503,6 +511,7 @@ export function WriteTab({
           <LintCardList
             loading={effectiveLoading}
             english={effectiveEnglish}
+            checkFailed={lintFailedForCurrentText}
             lints={effectiveLints}
             ignoredIds={ignoredIds}
             canUndo={undoStack.length > 0}
@@ -520,11 +529,6 @@ export function WriteTab({
             onUndo={handleUndo}
             onSelectCard={handleSelectCard}
           />
-          {lintFailedForCurrentText && !effectiveLoading && (
-            <p role="status" className="text-xs text-ink-muted">
-              {MESSAGES.grammar.checkFailed}
-            </p>
-          )}
           {showEmptyGrammarBanner && (
             <p className="text-xs text-ink-muted">{MESSAGES.grammar.noIssues}</p>
           )}

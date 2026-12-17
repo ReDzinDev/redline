@@ -9,6 +9,7 @@ describe("formatCaptureError", () => {
       MESSAGES.captureErrors.selection_too_long,
     );
     expect(formatCaptureError("clipboard_busy")).toBe(MESSAGES.captureErrors.clipboard_busy);
+    expect(formatCaptureError("clipboard_changed")).toBe(MESSAGES.captureErrors.clipboard_changed);
     expect(formatCaptureError("unknown_code")).toBe(MESSAGES.captureErrors.default);
   });
 });
@@ -93,6 +94,7 @@ describe("formatApiError", () => {
     const codes = [
       "selection_too_long",
       "clipboard_busy",
+      "clipboard_changed",
       "paste_failed",
       "accept_stale",
       "accept_in_progress",

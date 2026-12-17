@@ -81,8 +81,10 @@ export function MainApp() {
 
   useEffect(() => {
     let active = true;
+    let hasAppliedDraft = false;
     const applyDraft = (draft: PendingEditorDraft | null) => {
       if (!active || !draft) return;
+      hasAppliedDraft = true;
       setEditorText(draft.text);
       persistDraft(draft.text);
       setEditorSourceApp(draft.sourceApp);
@@ -90,23 +92,24 @@ export function MainApp() {
       navigateTab("write");
     };
 
-    Promise.all([getAppStatus(), getSettings(), takeEditorDraft(), takePendingMainTab()])
-      .then(async ([loadedStatus, loadedSettings, draft, pendingTab]) => {
+    // Status/settings load first; startup routing happens before awaiting the model catalog so a
+    // live draft arriving during that await cannot be overwritten by older startup state.
+    Promise.all([getAppStatus(), getSettings(), takePendingMainTab()])
+      .then(async ([loadedStatus, loadedSettings, pendingTab]) => {
         if (!active) return;
         applyTheme(loadedSettings.theme);
         setStatus(loadedStatus);
         setSettings(loadedSettings);
+        if (!hasAppliedDraft) {
+          if (loadedStatus.hotkeyConflict) {
+            setActiveTab("settings");
+          } else if (pendingTab) {
+            setActiveTab(pendingTab);
+          }
+        }
         const loadedModels = await getCuratedModels(loadedSettings.provider).catch(() => []);
         if (!active) return;
         setModels(loadedModels);
-
-        if (draft) {
-          applyDraft(draft);
-        } else if (loadedStatus.hotkeyConflict) {
-          setActiveTab("settings");
-        } else if (pendingTab) {
-          setActiveTab(pendingTab);
-        }
       })
       .catch(() => {});
 
@@ -123,21 +126,32 @@ export function MainApp() {
       })
       .catch(() => {});
 
-    listenEditorLoadDraft((draft) => {
-      applyDraft(draft);
-      // The Rust side always stashes a copy too; consume it now that the live event was applied
-      // so the same draft is not replayed on a later cold open.
-      takeEditorDraft().catch(() => {});
+    // The Rust side always stashes the draft before emitting `editor:load-draft`; always read the
+    // latest stash (instead of also applying the event payload) so startup/live paths cannot
+    // double-apply or let an older draft win. The initial take after listener registration closes
+    // the cold-start race where the event fired before this listener existed.
+    listenEditorLoadDraft(() => {
+      takeEditorDraft()
+        .then(applyDraft)
+        .catch(() => {});
     })
       .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
         unlistenDraft = fn;
-        // Close the startup race: if a draft was stashed after the initial takeEditorDraft()
-        // but before this listener registered, take it now.
         takeEditorDraft()
           .then(applyDraft)
           .catch(() => {});
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) {
+          takeEditorDraft()
+            .then(applyDraft)
+            .catch(() => {});
+        }
+      });
 
     listenThemeChanged((theme) => {
       applyTheme(theme);

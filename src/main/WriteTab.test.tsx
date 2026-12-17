@@ -197,7 +197,10 @@ describe("WriteTab component", () => {
       onOpenSettings: () => {},
     };
     const { rerender } = render(<WriteTab text="Teh cat." {...props} />);
-    await screen.findByRole("button", { name: "The" });
+    const fixBtn = await screen.findByRole("button", { name: "The" });
+    // Apply a fix first so Undo history exists; the failure must not claim "No grammar issues".
+    fireEvent.click(fixBtn, { detail: 1 });
+    expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
 
     failNext = true;
     rerender(<WriteTab text="Teh cat!" {...props} />);
@@ -206,6 +209,93 @@ describe("WriteTab component", () => {
       { timeout: 1500 },
     );
     expect(screen.queryByRole("button", { name: "The" })).not.toBeInTheDocument();
+    expect(screen.queryByText("No grammar issues")).not.toBeInTheDocument();
+    // Undo history stays available alongside the failure message.
+    expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
+  });
+
+  it("shows Checking instead of No grammar issues while changed text waits for linting", async () => {
+    const tehLint = {
+      id: "l1",
+      start: 0,
+      end: 3,
+      flagged: "Teh",
+      category: "spelling" as const,
+      kind: "Spelling",
+      ruleName: "SpellCheck",
+      message: "Typo",
+      suggestions: [{ label: "The", replacement: "The" }],
+    };
+    mocks.lintText.mockImplementationOnce((_text: string, reqId: number) =>
+      Promise.resolve({ requestId: reqId, english: true, lints: [tehLint] }),
+    );
+    const props = {
+      sourceApp: null,
+      draftRevision: 1,
+      recentCustom: [],
+      onTextChange: () => {},
+      onRecentCustomChange: () => {},
+      onOpenSettings: () => {},
+    };
+    const { rerender } = render(<WriteTab text="Teh cat." {...props} />);
+    await screen.findByRole("button", { name: "The" });
+
+    // Next lint stays pending; during the 300ms debounce the UI must not claim "No grammar issues".
+    mocks.lintText.mockImplementation(() => new Promise(() => {}));
+    rerender(<WriteTab text="Teh cat!" {...props} />);
+    expect(screen.getByText("Checking…")).toBeInTheDocument();
+    expect(screen.queryByText("No grammar issues")).not.toBeInTheDocument();
+  });
+
+  it("re-lints the current text after an async dictionary action finishes", async () => {
+    let resolveDict: ((value: { personalDictionary: string[] }) => void) | undefined;
+    mocks.addDictionaryWord.mockImplementation(
+      () =>
+        new Promise<{ personalDictionary: string[] }>((resolve) => {
+          resolveDict = resolve;
+        }),
+    );
+    const tehLint = {
+      id: "l1",
+      start: 0,
+      end: 3,
+      flagged: "Teh",
+      category: "spelling" as const,
+      kind: "Spelling",
+      ruleName: "SpellCheck",
+      message: "Typo",
+      suggestions: [{ label: "The", replacement: "The" }],
+    };
+    mocks.lintText.mockImplementation((_text: string, reqId: number) =>
+      Promise.resolve({ requestId: reqId, english: true, lints: [tehLint] }),
+    );
+    const props = {
+      sourceApp: null,
+      draftRevision: 1,
+      recentCustom: [],
+      onTextChange: () => {},
+      onRecentCustomChange: () => {},
+      onOpenSettings: () => {},
+    };
+    const { rerender } = render(<WriteTab text="Teh cat." {...props} />);
+    await screen.findByRole("button", { name: "The" });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ Dict" }), { detail: 1 });
+    rerender(<WriteTab text="Teh cat!" {...props} />);
+    await waitFor(
+      () => expect(mocks.lintText).toHaveBeenLastCalledWith("Teh cat!", expect.any(Number)),
+      { timeout: 1500 },
+    );
+
+    await act(async () => {
+      resolveDict?.({ personalDictionary: ["Teh"] });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      const calls = mocks.lintText.mock.calls;
+      expect(calls.length).toBeGreaterThanOrEqual(3);
+      expect(calls[calls.length - 1]?.[0]).toBe("Teh cat!");
+    });
   });
 
   it("cancels an in-flight rewrite when unmounted (for example when switching tabs away)", async () => {

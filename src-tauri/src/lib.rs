@@ -52,6 +52,9 @@ pub struct AppState {
     /// Re-entrancy guard for `accept_popup_result` so a double Enter/click cannot start a
     /// second paste while the first accept is still in flight.
     pub popup_accepting: AtomicBool,
+    /// Re-entrancy guard for `open_in_editor` so Ctrl+E key-repeat/double-click cannot overlap
+    /// draft stash + live-event emission with a stale `source_app: None` draft.
+    pub open_editor_in_progress: AtomicBool,
     pub popup: Mutex<PopupLifecycle>,
     pub session_counter: AtomicU64,
     pub active_capture: Mutex<Option<ActiveCapture>>,
@@ -510,6 +513,7 @@ pub fn run() {
                 quitting: AtomicBool::new(false),
                 hotkey_paused: AtomicBool::new(false),
                 popup_accepting: AtomicBool::new(false),
+                open_editor_in_progress: AtomicBool::new(false),
                 popup: Mutex::new(PopupLifecycle::default()),
                 session_counter: AtomicU64::new(0),
                 active_capture: Mutex::new(None),

@@ -169,6 +169,9 @@ export function ResultPanel({
     formatCostUsd(result.costUsd),
     formatElapsedSeconds(result.elapsedMs),
   ].filter(Boolean);
+  // Whitespace-only edited results behave like empty results everywhere (Enter closes, accept
+  // rejects them), so hide Copy/Replace/Use/Refine and never offer a dead action.
+  const hasUsableText = result.text.trim().length > 0;
 
   return (
     <section
@@ -200,84 +203,83 @@ export function ResultPanel({
           </button>
         )}
 
-        {result.status === "complete" && (result.text.length > 0 || editing) && (
-          <div className="flex items-center gap-1.5">
-            {result.text.length > 0 && !result.unchanged && !editing && (
-              <button
-                type="button"
-                aria-pressed={showDiff}
-                onClick={(e) => {
-                  if (e.detail > 0) e.currentTarget.blur();
-                  onToggleDiff();
-                }}
-                className={`rounded-sm border px-2 py-0.5 text-2xs font-medium transition focus-visible:ring-2 focus-visible:ring-accent ${
-                  showDiff
-                    ? "border-accent bg-accent text-accent-contrast"
-                    : "border-line-strong bg-canvas text-ink hover:bg-hover"
-                }`}
-              >
-                {showDiff ? MESSAGES.popup.resultTab : MESSAGES.popup.diffTab}
-              </button>
-            )}
-            {onToggleEdit && (result.text.length > 0 || editing) && (
-              <button
-                type="button"
-                aria-pressed={editing}
-                onClick={(e) => {
-                  if (e.detail > 0) e.currentTarget.blur();
-                  onToggleEdit();
-                }}
-                className={`rounded-sm border px-2 py-0.5 text-2xs font-medium transition focus-visible:ring-2 focus-visible:ring-accent ${
-                  editing
-                    ? "border-accent bg-accent text-accent-contrast"
-                    : "border-line-strong bg-canvas text-ink hover:bg-hover"
-                }`}
-              >
-                {editing ? MESSAGES.popup.doneEditing : MESSAGES.popup.edit}
-              </button>
-            )}
-            {result.text.length > 0 && (
-              <>
+        {result.status === "complete" &&
+          (hasUsableText || editing || onToggleEdit !== undefined) && (
+            <div className="flex items-center gap-1.5">
+              {hasUsableText && !result.unchanged && !editing && (
                 <button
                   type="button"
-                  title={MESSAGES.popup.copyTitle}
                   onClick={(e) => {
                     if (e.detail > 0) e.currentTarget.blur();
-                    onCopy(result.text);
+                    onToggleDiff();
                   }}
-                  className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
+                  className={`rounded-sm border px-2 py-0.5 text-2xs font-medium transition focus-visible:ring-2 focus-visible:ring-accent ${
+                    showDiff
+                      ? "border-accent bg-accent text-accent-contrast"
+                      : "border-line-strong bg-canvas text-ink hover:bg-hover"
+                  }`}
                 >
-                  {copied ? MESSAGES.popup.copied : MESSAGES.popup.copy}
+                  {showDiff ? MESSAGES.popup.resultTab : MESSAGES.popup.diffTab}
                 </button>
-                {onPasteResult && !result.unchanged && (
+              )}
+              {onToggleEdit && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    if (e.detail > 0) e.currentTarget.blur();
+                    onToggleEdit();
+                  }}
+                  className={`rounded-sm border px-2 py-0.5 text-2xs font-medium transition focus-visible:ring-2 focus-visible:ring-accent ${
+                    editing
+                      ? "border-accent bg-accent text-accent-contrast"
+                      : "border-line-strong bg-canvas text-ink hover:bg-hover"
+                  }`}
+                >
+                  {editing ? MESSAGES.popup.doneEditing : MESSAGES.popup.edit}
+                </button>
+              )}
+              {hasUsableText && (
+                <>
                   <button
                     type="button"
-                    title={MESSAGES.popup.replaceTitle}
+                    title={MESSAGES.popup.copyTitle}
                     onClick={(e) => {
                       if (e.detail > 0) e.currentTarget.blur();
-                      onPasteResult();
+                      onCopy(result.text);
                     }}
-                    className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
+                    className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
                   >
-                    {MESSAGES.popup.paste}
+                    {copied ? MESSAGES.popup.copied : MESSAGES.popup.copy}
                   </button>
-                )}
-                {onUseResult && !result.unchanged && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      if (e.detail > 0) e.currentTarget.blur();
-                      onUseResult(result.text);
-                    }}
-                    className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
-                  >
-                    {MESSAGES.write.useThis}
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        )}
+                  {onPasteResult && !result.unchanged && (
+                    <button
+                      type="button"
+                      title={MESSAGES.popup.replaceTitle}
+                      onClick={(e) => {
+                        if (e.detail > 0) e.currentTarget.blur();
+                        onPasteResult();
+                      }}
+                      className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      {MESSAGES.popup.paste}
+                    </button>
+                  )}
+                  {onUseResult && !result.unchanged && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        if (e.detail > 0) e.currentTarget.blur();
+                        onUseResult(result.text);
+                      }}
+                      className="rounded-sm bg-accent px-2 py-0.5 text-2xs font-medium text-accent-contrast hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      {MESSAGES.write.useThis}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
       </div>
 
       <div className="min-h-32 flex-1 overflow-y-auto rounded-sm border border-line bg-canvas p-2.5 select-text">
@@ -289,14 +291,14 @@ export function ResultPanel({
             onChange={(e) => onEditResultText(e.target.value)}
             className="h-full min-h-28 w-full resize-none bg-transparent text-sm leading-relaxed text-ink outline-none"
           />
-        ) : result.status === "complete" && showDiff && !result.unchanged ? (
+        ) : result.status === "complete" && hasUsableText && showDiff && !result.unchanged ? (
           <DiffView original={originalText} modified={result.text} />
         ) : (
           <div className="text-sm leading-relaxed whitespace-pre-wrap text-ink">{result.text}</div>
         )}
       </div>
 
-      {result.status === "complete" && result.text.length > 0 && onRefine && !editing && (
+      {result.status === "complete" && hasUsableText && onRefine && !editing && (
         <div
           role="group"
           aria-label={MESSAGES.a11y.refineResult}

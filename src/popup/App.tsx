@@ -102,6 +102,7 @@ export function PopupApp() {
   // Harper state
   const [lintLoading, setLintLoading] = useState(false);
   const [lintEnglish, setLintEnglish] = useState(true);
+  const [lintFailed, setLintFailed] = useState(false);
   const [lints, setLints] = useState<LintDto[]>([]);
   const [ignoredIds, setIgnoredIds] = useState<Set<string>>(() => new Set());
   const [undoStack, setUndoStack] = useState<string[]>([]);
@@ -114,6 +115,13 @@ export function PopupApp() {
   const expandedRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
   const acceptInFlightRef = useRef(false);
+  // Synchronous mirror of fallbackNotice.kind so the global keydown handler and accept guard see
+  // the result of a just-finished accept without waiting for a passive effect to re-subscribe.
+  const fallbackNoticeKindRef = useRef<"none" | "info" | "error">("none");
+  const latestTextRef = useRef(text);
+  useEffect(() => {
+    latestTextRef.current = text;
+  }, [text]);
 
   // Sync theme on mount and whenever Settings changes it.
   useEffect(() => {
@@ -139,16 +147,23 @@ export function PopupApp() {
   const runLint = useCallback((targetText: string) => {
     const reqId = ++lintRequestIdRef.current;
     setLintLoading(true);
+    setLintFailed(false);
     lintText(targetText, reqId)
       .then((res) => {
         if (!isLatestLintResponse(res.requestId, lintRequestIdRef.current)) return;
         setLintEnglish(res.english);
         setLints(res.lints);
         setLintLoading(false);
+        setLintFailed(false);
       })
       .catch(() => {
         if (reqId !== lintRequestIdRef.current) return;
+        // Drop suggestions from the previous text and surface the failure instead of leaving
+        // stale cards active on the new text.
+        setLints([]);
+        setLintEnglish(true);
         setLintLoading(false);
+        setLintFailed(true);
       });
   }, []);
 
@@ -241,6 +256,7 @@ export function PopupApp() {
       setCopied(false);
       setShowDiff(false);
       setEditingResult(false);
+      fallbackNoticeKindRef.current = "none";
       setFallbackNotice(null);
       setLiveAnnouncement("");
       setSubMode("none");
@@ -250,6 +266,7 @@ export function PopupApp() {
       setResult(INITIAL_RESULT);
       setLints([]);
       setLintEnglish(true);
+      setLintFailed(false);
       setLintLoading(false);
       setIgnoredIds(new Set());
       setUndoStack([]);
@@ -367,22 +384,23 @@ export function PopupApp() {
     (word: string) => {
       addDictionaryWord(word)
         .then(() => {
-          runLint(text);
+          // Use the latest text, not the text captured when the button was clicked.
+          runLint(latestTextRef.current);
         })
         .catch(() => {});
     },
-    [runLint, text],
+    [runLint],
   );
 
   const handleDisableRule = useCallback(
     (ruleName: string) => {
       toggleLintRule(ruleName, false)
         .then(() => {
-          runLint(text);
+          runLint(latestTextRef.current);
         })
         .catch(() => {});
     },
-    [runLint, text],
+    [runLint],
   );
 
   const handleSelectAction = useCallback(
@@ -450,22 +468,27 @@ export function PopupApp() {
       // copied_fallback notice is shown the capture is already consumed, so ignore later accepts
       // (pressing Enter again must not copy again or overwrite the notice with a false error).
       if (acceptInFlightRef.current) return;
-      if (fallbackNotice?.kind === "info") return;
-      if (fallbackNotice?.kind === "error") setFallbackNotice(null);
+      if (fallbackNoticeKindRef.current === "info") return;
+      if (fallbackNoticeKindRef.current === "error") {
+        fallbackNoticeKindRef.current = "none";
+        setFallbackNotice(null);
+      }
       acceptInFlightRef.current = true;
       try {
         const res = await acceptPopupResult(sessionIdRef.current, textToPaste, historyMeta);
         if (res.outcome === "copied_fallback") {
+          fallbackNoticeKindRef.current = "info";
           setFallbackNotice({ kind: "info", text: MESSAGES.popup.copiedFallbackNotice });
         }
       } catch (err: unknown) {
         const headline = isApiError(err) ? formatApiError(err).headline : "Couldn't paste text.";
+        fallbackNoticeKindRef.current = "error";
         setFallbackNotice({ kind: "error", text: headline });
       } finally {
         acceptInFlightRef.current = false;
       }
     },
-    [fallbackNotice],
+    [],
   );
 
   const handleCopy = useCallback(async (value: string) => {
@@ -537,13 +560,16 @@ export function PopupApp() {
         if (shouldIgnoreGlobalEnter(tagName, isContentEditable, e.isComposing)) {
           return;
         }
-        const action = resolveEnterAction({
-          phase,
-          aiStatus: result.status,
-          aiTextEmpty: result.text.trim().length === 0,
-          aiUnchanged: result.unchanged,
-          harperFixesApplied,
-        });
+        const action =
+          fallbackNoticeKindRef.current === "info"
+            ? "close"
+            : resolveEnterAction({
+                phase,
+                aiStatus: result.status,
+                aiTextEmpty: result.text.trim().length === 0,
+                aiUnchanged: result.unchanged,
+                harperFixesApplied,
+              });
         if (action === "noop") return;
         e.preventDefault();
         if (action === "paste_ai") {
@@ -623,13 +649,16 @@ export function PopupApp() {
     undoStack.length,
   ]);
 
-  const enterOutcome = resolveEnterAction({
-    phase,
-    aiStatus: result.status,
-    aiTextEmpty: result.text.trim().length === 0,
-    aiUnchanged: result.unchanged,
-    harperFixesApplied,
-  });
+  const enterOutcome =
+    fallbackNotice?.kind === "info"
+      ? "close"
+      : resolveEnterAction({
+          phase,
+          aiStatus: result.status,
+          aiTextEmpty: result.text.trim().length === 0,
+          aiUnchanged: result.unchanged,
+          harperFixesApplied,
+        });
 
   const hintText =
     result.status === "streaming"
@@ -775,6 +804,7 @@ export function PopupApp() {
           <LintCardList
             loading={lintLoading}
             english={lintEnglish}
+            checkFailed={lintFailed && !lintLoading}
             lints={lints}
             ignoredIds={ignoredIds}
             canUndo={undoStack.length > 0}
@@ -827,14 +857,18 @@ export function PopupApp() {
             onOpenSettings={() => {
               openSettings().catch(() => {});
             }}
-            onPasteResult={() => {
-              void handleAcceptText(result.text, {
-                action: result.actionLabel || "AI rewrite",
-                model: result.modelUsed ?? "OpenRouter",
-                costUsd: result.costUsd,
-                original: initialText,
-              });
-            }}
+            onPasteResult={
+              fallbackNotice?.kind === "info"
+                ? undefined
+                : () => {
+                    void handleAcceptText(result.text, {
+                      action: result.actionLabel || "AI rewrite",
+                      model: result.modelUsed ?? "OpenRouter",
+                      costUsd: result.costUsd,
+                      original: initialText,
+                    });
+                  }
+            }
           />
 
           {fallbackNotice && (

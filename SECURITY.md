@@ -38,4 +38,4 @@ We will acknowledge reports promptly and coordinate a fix before public disclosu
   prints nothing), so it is not built for Windows or any active target.
 
 Re-check this section when bumping `harper-core`, and run
-`cargo tree --locked --target x86_64-pc-windows-msvc -i zip` afterwards.
+`cargo tree --locked --target x86_64-pc-windows-msvc -i zip@8.6.0` afterwards.

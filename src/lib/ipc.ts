@@ -13,6 +13,7 @@ export type ErrorCode =
   | "elevated_target"
   | "selection_too_long"
   | "clipboard_busy"
+  | "clipboard_changed"
   | "accept_stale"
   | "accept_in_progress"
   | "empty_accept"

@@ -315,10 +315,14 @@ fn schedule_popup_blur_check(app: &AppHandle, delay: Duration) {
         tokio::time::sleep(delay).await;
         let check_app = app_handle.clone();
         let _ = app_handle.run_on_main_thread(move || {
-            if is_popup_foreground(&check_app)
-                || is_popup_minimized(&check_app)
-                || placement::is_foreground_taskbar()
-            {
+            if is_popup_foreground(&check_app) || is_popup_minimized(&check_app) {
+                return;
+            }
+            if placement::is_foreground_taskbar() {
+                // The taskbar or a taskbar menu is foreground (for example a click or
+                // right-click still in progress). Re-check shortly instead of dropping the blur
+                // check forever; once the interaction ends this dismisses/minimizes normally.
+                schedule_popup_blur_check(&check_app, Duration::from_millis(150));
                 return;
             }
             let st = check_app.state::<AppState>();
@@ -502,11 +506,15 @@ pub fn activate_popup_after_capture(app: &AppHandle) {
 /// Re-shows the popup on the UI thread with proper state tracking to display a fallback notice.
 pub fn reshow_popup_for_notice(app: &AppHandle) {
     let state = app.state::<AppState>();
-    state
+    let shown = state
         .popup
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .reshow_for_notice(Instant::now());
+    if !shown {
+        // A newer session already took over the popup; never steal focus from it.
+        return;
+    }
 
     let show_in_taskbar = state.has_active_capture();
     let app_handle = app.clone();
