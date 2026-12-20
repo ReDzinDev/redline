@@ -428,7 +428,7 @@ mod tests {
             ": OPENROUTER PROCESSING\r\n",
             "\r\n",
             "data: {\"model\":\"anthropic/claude-haiku-5.5\",\"choices\":[{\"delta\":{\"content\":null,\"reasoning\":\"ignored\"}}]}\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"OlÃ¡ ðŸš€\"}}]}\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Olá 🚀\"}}]}\r\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\r\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"cost\":0.00002,\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\r\n",
             "data: [DONE]\r\n"
@@ -448,8 +448,8 @@ mod tests {
             .expect("finish ok");
         assert!(completion.complete);
         assert_eq!(completion.finish_reason, "stop");
-        assert_eq!(completion.text, "OlÃ¡ ðŸš€!");
-        assert_eq!(streamed, "OlÃ¡ ðŸš€!");
+        assert_eq!(completion.text, "Olá 🚀!");
+        assert_eq!(streamed, "Olá 🚀!");
         assert_eq!(completion.cost_usd, Some(0.00002));
         assert_eq!(completion.reasoning_tokens, Some(0));
     }
@@ -463,7 +463,7 @@ mod tests {
             "event: ping\r\n",
             "data: {\"type\":\"ping\"}\r\n\r\n",
             "event: content_block_delta\r\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OlÃ¡ ðŸš€\"}}\r\n\r\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Olá 🚀\"}}\r\n\r\n",
             "event: content_block_delta\r\n",
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"!\"}}\r\n\r\n",
             "event: message_delta\r\n",
@@ -483,8 +483,8 @@ mod tests {
         assert!(completion.complete);
         assert_eq!(completion.model_used, "claude-haiku-4-5-20251001");
         assert_eq!(completion.finish_reason, "end_turn");
-        assert_eq!(completion.text, "OlÃ¡ ðŸš€!");
-        assert_eq!(streamed, "OlÃ¡ ðŸš€!");
+        assert_eq!(completion.text, "Olá 🚀!");
+        assert_eq!(streamed, "Olá 🚀!");
     }
 
     #[test]

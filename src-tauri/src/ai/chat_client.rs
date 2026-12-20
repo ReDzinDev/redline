@@ -849,6 +849,7 @@ mod tests {
         listener.set_nonblocking(true).expect("nonblocking");
         let base_url = format!("http://{}", listener.local_addr().expect("addr"));
         let handle = std::thread::spawn(move || {
+            let started = Instant::now();
             let mut served = 0;
             let mut idle_since: Option<Instant> = None;
             loop {
@@ -861,10 +862,15 @@ mod tests {
                         served += 1;
                         idle_since = Some(Instant::now());
                     }
-                    // Only start the "no more retries" idle window after the first request has
-                    // been served, so a slow test thread can never outrun the listener.
+                    // Wait up to 10 s for the first request (so a slow test thread cannot outrun
+                    // the listener, but a test failing before any request does not hang), then
+                    // stop once no extra retry arrives for 400 ms.
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        if idle_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(400)) {
+                        let expired = match idle_since {
+                            Some(t) => t.elapsed() >= Duration::from_millis(400),
+                            None => started.elapsed() >= Duration::from_secs(10),
+                        };
+                        if expired {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(5));
