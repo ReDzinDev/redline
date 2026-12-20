@@ -9,8 +9,10 @@ interface LintCardListProps {
   lints: LintDto[];
   ignoredIds: ReadonlySet<string>;
   canUndo: boolean;
-  /** Render the existing "No grammar issues" header even with no undo history (Write tab). */
-  showNoIssuesWhenEmpty?: boolean;
+  /** Render the header even when there are no lints and no undo history (Write tab). */
+  showHeaderWhenEmpty?: boolean;
+  /** False when there is no checkable text (empty or over-limit Write tab), hiding "No grammar issues". */
+  hasCheckableText?: boolean;
   highlightedLintId?: string | null;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -30,7 +32,8 @@ export function LintCardList({
   lints,
   ignoredIds,
   canUndo,
-  showNoIssuesWhenEmpty = false,
+  showHeaderWhenEmpty = false,
+  hasCheckableText = true,
   highlightedLintId,
   collapsed = false,
   onToggleCollapse,
@@ -63,7 +66,13 @@ export function LintCardList({
     return <p className="text-xs text-ink-muted">{MESSAGES.grammar.englishOnly}</p>;
   }
 
-  if (!checking && visible.length === 0 && !canUndo && !checkFailed && !showNoIssuesWhenEmpty) {
+  if (
+    !checking &&
+    visible.length === 0 &&
+    !canUndo &&
+    !checkFailed &&
+    !(showHeaderWhenEmpty && hasCheckableText)
+  ) {
     return null;
   }
 
@@ -81,7 +90,9 @@ export function LintCardList({
                 ? MESSAGES.grammar.issuesCount(visible.length + overflowCount)
                 : checkFailed
                   ? MESSAGES.grammar.checkFailed
-                  : MESSAGES.grammar.noIssues}
+                  : hasCheckableText
+                    ? MESSAGES.grammar.noIssues
+                    : ""}
           </span>
           {onToggleCollapse && !checking && visible.length > 0 && (
             <button

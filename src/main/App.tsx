@@ -299,6 +299,8 @@ export function MainApp() {
             sourceApp={editorSourceApp}
             draftRevision={draftRevision}
             recentCustom={settings.recentCustomInstructions}
+            personalDictionary={settings.personalDictionary}
+            disabledLintRules={settings.disabledLintRules}
             onTextChange={handleEditorTextChange}
             onRecentCustomChange={(next) => {
               settingsRequestRef.current += 1;

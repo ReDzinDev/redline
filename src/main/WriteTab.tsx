@@ -35,6 +35,7 @@ import { useCopiedFlag } from "../lib/useCopiedFlag";
 const EDITOR_MAX_CHARS = 40_000;
 const LINT_DEBOUNCE_MS = 300;
 const NO_LINTS: LintDto[] = [];
+const NO_SETTINGS_LIST: string[] = [];
 
 function countWords(text: string): number {
   const trimmed = text.trim();
@@ -47,6 +48,8 @@ interface WriteTabProps {
   sourceApp: string | null;
   draftRevision?: number;
   recentCustom: string[];
+  personalDictionary?: string[];
+  disabledLintRules?: string[];
   onTextChange: (next: string) => void;
   onRecentCustomChange: (next: string[]) => void;
   onSettingsChange?: (next: SettingsDto) => void;
@@ -58,6 +61,8 @@ export function WriteTab({
   sourceApp,
   draftRevision = 0,
   recentCustom,
+  personalDictionary = NO_SETTINGS_LIST,
+  disabledLintRules = NO_SETTINGS_LIST,
   onTextChange,
   onRecentCustomChange,
   onSettingsChange,
@@ -154,6 +159,16 @@ export function WriteTab({
     resetCopied();
     setLiveAnnouncement("");
   }, [resetCopied]);
+
+  // Grammar settings can change from the popup (+ Dict / Hide rule) and be refreshed when the main
+  // window regains focus; re-lint the current editor text when the rules/dictionary signature changes.
+  const grammarSettingsSig = `${personalDictionary.join("\n")}\u0000${disabledLintRules.join("\n")}`;
+  const prevGrammarSigRef = useRef(grammarSettingsSig);
+  useEffect(() => {
+    if (grammarSettingsSig === prevGrammarSigRef.current) return;
+    prevGrammarSigRef.current = grammarSettingsSig;
+    triggerLintNow(latestTextRef.current);
+  }, [grammarSettingsSig, triggerLintNow]);
 
   // Reset stale AI / undo / ignore state whenever a new external draft is loaded into WriteTab.
   const prevDraftRevisionRef = useRef(draftRevision);
@@ -464,7 +479,8 @@ export function WriteTab({
             lints={effectiveLints}
             ignoredIds={ignoredIds}
             canUndo={undoStack.length > 0}
-            showNoIssuesWhenEmpty={hasText && !overLimit}
+            showHeaderWhenEmpty
+            hasCheckableText={hasText && !overLimit}
             onApply={handleApplyLint}
             onIgnore={(id) =>
               setIgnoredIds((prev) => {

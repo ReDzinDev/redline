@@ -155,6 +155,7 @@ export function PopupApp() {
 
   const runAction = useCallback(
     (currentText: string, req: ActionRequestDto) => {
+      if (currentText.trim().length === 0) return;
       const nextRequestId = ++aiRequestIdRef.current;
       const actionLabel = labelForAction(req);
       setActiveAction(req);
