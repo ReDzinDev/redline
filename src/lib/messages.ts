@@ -381,7 +381,9 @@ export const MESSAGES = {
 
 export function formatCaptureError(code: string): string {
   const errors: Readonly<Record<string, string>> = MESSAGES.captureErrors;
-  return errors[code] ?? MESSAGES.captureErrors.default;
+  return Object.prototype.hasOwnProperty.call(errors, code)
+    ? (errors[code] ?? MESSAGES.captureErrors.default)
+    : MESSAGES.captureErrors.default;
 }
 
 export type ErrorNextStep =
@@ -492,7 +494,9 @@ export function formatApiError(err: ApiErrorDto): {
   detail: string | null;
   nextStep: ErrorNextStep;
 } {
-  const copy = API_ERROR_COPY[err.code];
+  const copy = Object.prototype.hasOwnProperty.call(API_ERROR_COPY, err.code)
+    ? API_ERROR_COPY[err.code]
+    : undefined;
   if (!copy) {
     return { headline: "Something went wrong.", detail: err.detail, nextStep: "retry" };
   }

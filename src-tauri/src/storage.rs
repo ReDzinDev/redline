@@ -124,7 +124,10 @@ pub fn write_atomic_json(path: &Path, serialized: &str) -> std::io::Result<()> {
 #[cfg(test)]
 pub mod test_util {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
     /// Creates a unique temporary directory for a test; callers remove it when done.
     pub fn temp_dir(label: &str) -> PathBuf {
@@ -132,7 +135,8 @@ pub mod test_util {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("redline_{label}_{nanos}"));
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("redline_{label}_{nanos}_{seq}"));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
