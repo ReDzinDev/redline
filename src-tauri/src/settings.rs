@@ -132,11 +132,13 @@ pub fn normalize_theme(raw: &str) -> &'static str {
 }
 
 pub fn normalize_dialect(raw: &str) -> &'static str {
+    // Accept the same aliases as `grammar::parse_dialect` so load-time normalization never
+    // changes a dialect the grammar engine would have honored.
     match raw.trim().to_ascii_lowercase().as_str() {
-        "british" => "british",
-        "canadian" => "canadian",
-        "australian" => "australian",
-        "indian" => "indian",
+        "british" | "gb" | "uk" => "british",
+        "canadian" | "ca" => "canadian",
+        "australian" | "au" => "australian",
+        "indian" | "in" => "indian",
         _ => "american",
     }
 }
