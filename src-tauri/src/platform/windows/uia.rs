@@ -94,17 +94,20 @@ impl UiaReader {
         // content alone always gets the full selection_unit_budget for limit detection.
         let unit_budget = selection_unit_budget(max_chars).saturating_add(MAX_UIA_RANGES as usize);
         let deadline = Instant::now() + UIA_TOTAL_BUDGET;
-        let over_budget = || cancel.load(Ordering::SeqCst) || Instant::now() >= deadline;
+        let check_budget = || {
+            if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                None
+            } else {
+                Some(())
+            }
+        };
 
-        // SAFETY: Standard UIA COM calls on the focused element only.
+        // SAFETY: Standard UIA COM calls on the focused element only. The budget is checked
+        // between every COM call so a slow provider cannot run far past the overall deadline.
         unsafe {
-            if over_budget() {
-                return None;
-            }
+            check_budget()?;
             let element = uia.GetFocusedElement().ok()?;
-            if over_budget() {
-                return None;
-            }
+            check_budget()?;
 
             // Focus can move during the UIA round-trip; only read a selection belonging to the
             // target process we captured. On mismatch fall back to the clipboard path, which
@@ -114,30 +117,33 @@ impl UiaReader {
                 log::debug!("UIA focused element process changed; falling back to clipboard");
                 return None;
             }
-            if over_budget() {
-                return None;
-            }
+            check_budget()?;
 
             // Try TextPattern2 first, then fall back to TextPattern.
-            let ranges = if let Ok(ranges) = element
+            let pattern2 = element
                 .GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
-                .and_then(|p| p.GetSelection())
-            {
-                ranges
-            } else {
-                if over_budget() {
-                    return None;
-                }
-                element
-                    .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                    .and_then(|p| p.GetSelection())
-                    .ok()?
-            };
-            if over_budget() {
-                return None;
+                .ok();
+            check_budget()?;
+            let mut ranges = None;
+            if let Some(pattern) = pattern2 {
+                ranges = pattern.GetSelection().ok();
+                check_budget()?;
             }
-
-            let count = ranges.Length().ok()?;
+            let ranges = match ranges {
+                Some(ranges) => ranges,
+                None => {
+                    let pattern = element
+                        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        .ok();
+                    check_budget()?;
+                    let selection = pattern?.GetSelection().ok();
+                    check_budget()?;
+                    selection?
+                }
+            };
+            let count = ranges.Length().ok();
+            check_budget()?;
+            let count = count?;
             if !selection_range_count_within_limit(count) {
                 if count > MAX_UIA_RANGES {
                     log::debug!(
@@ -150,12 +156,7 @@ impl UiaReader {
             let mut collected_units: usize = 0;
 
             for i in 0..count {
-                if over_budget() {
-                    log::debug!(
-                        "UIA selection read exceeded time budget; falling back to clipboard"
-                    );
-                    return None;
-                }
+                check_budget()?;
                 let remaining_units = unit_budget.saturating_sub(collected_units);
                 if remaining_units == 0 {
                     break;
@@ -167,16 +168,12 @@ impl UiaReader {
                     log::debug!("UIA GetElement({i}) failed; falling back to clipboard");
                     return None;
                 };
+                check_budget()?;
                 let Ok(bstr) = range.GetText(max_len) else {
                     log::debug!("UIA GetText failed for range {i}; falling back to clipboard");
                     return None;
                 };
-                if over_budget() {
-                    log::debug!(
-                        "UIA selection read exceeded time budget; falling back to clipboard"
-                    );
-                    return None;
-                }
+                check_budget()?;
                 let units = bstr.len();
                 // Keep non-contiguous ranges separate instead of gluing words together.
                 if !collected.is_empty() && units > 0 {

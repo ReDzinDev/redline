@@ -545,27 +545,32 @@ fn run_capture(
         return Err(CaptureError::Failed("capture cancelled".to_string()));
     }
 
-    let (read_res, clipboard_changed) = match clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS) {
-        Ok(read) if read.sequence == copy_seq => {
-            let res = if read.too_large {
-                Err(clipboard::ClipboardError::TooLarge {
-                    char_count: EDITOR_MAX_INPUT_CHARS.saturating_add(1),
-                })
-            } else {
-                Ok(read.text)
-            };
-            (Some(res), false)
-        }
-        // Another app replaced the clipboard between the target copy and our read: never adopt
-        // its content as the target selection; restoring with `copy_seq` will skip/keep it.
-        Ok(_) => (None, true),
-        Err(err) => (Some(Err(err)), false),
-    };
+    let (read_res, restore_guard, clipboard_changed) =
+        match clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS) {
+            // The clipboard still held the target copy when we opened it. Delayed-rendered (OLE)
+            // formats may bump the sequence while `GetClipboardData` renders them, so guard the
+            // restore with the sequence observed after the read (no external writer could have
+            // changed the clipboard while we held it open).
+            Ok(read) if read.sequence_before_read == copy_seq => {
+                let res = if read.too_large {
+                    Err(clipboard::ClipboardError::TooLarge {
+                        char_count: EDITOR_MAX_INPUT_CHARS.saturating_add(1),
+                    })
+                } else {
+                    Ok(read.text)
+                };
+                (Some(res), read.sequence, false)
+            }
+            // Another app replaced the clipboard between the target copy and our read: never adopt
+            // its content as the target selection; restoring with `copy_seq` will skip/keep it.
+            Ok(_) => (None, copy_seq, true),
+            Err(err) => (Some(Err(err)), copy_seq, false),
+        };
 
-    // Restore the original clipboard only while its sequence still equals the target copy we
-    // observed. If another app replaced the clipboard meanwhile, `restore_if_sequence` skips and
-    // disarms so the newer content survives.
-    if let Err(err) = snapshot.restore_if_sequence(copy_seq) {
+    // Restore the original clipboard only while its sequence still equals the state we observed
+    // for the target copy. If another app replaced the clipboard meanwhile,
+    // `restore_if_sequence` skips and disarms so the newer content survives.
+    if let Err(err) = snapshot.restore_if_sequence(restore_guard) {
         log::warn!("failed restoring clipboard after capture: {err}");
     }
     if clipboard_changed {
