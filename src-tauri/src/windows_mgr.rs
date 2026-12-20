@@ -478,6 +478,17 @@ pub fn show_popup_and_focus(app: &AppHandle) {
     let show_in_taskbar = app.state::<AppState>().has_active_capture();
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        // A hotkey may have hidden or minimized the popup after the caller transitioned it but
+        // before this closure runs on the UI thread; never re-show it unless still Visible.
+        if !app_handle
+            .state::<AppState>()
+            .popup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_visible()
+        {
+            return;
+        }
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
             set_popup_webview_state(&window, true);
             let _ = window.unminimize();

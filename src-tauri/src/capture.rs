@@ -111,14 +111,25 @@ impl Drop for BusyResetGuard {
     }
 }
 
+/// Admission state shared by job callers and the exit paths. While draining/stopped no new job
+/// may be queued, so a `Barrier` or `Shutdown` can never be overtaken by a fresh job carrying a
+/// new cancel token.
+#[derive(Default)]
+struct GateState {
+    draining: bool,
+    stopped: bool,
+}
+
 /// Owns the single dedicated MTA COM platform worker thread for UIA capture and clipboard/paste.
 pub struct PlatformWorker {
     tx: mpsc::Sender<WorkerJob>,
     busy: Arc<AtomicBool>,
-    /// Cancellation token of the most recently started job. Timeouts cancel only their own job's
-    /// token; `shutdown`/`cancel_active_and_wait` cancel through this slot so a long paste or
-    /// capture aborts at its next checkpoint and restores the clipboard.
+    /// Cancellation token of the most recently admitted job. Timeouts cancel only their own job's
+    /// token; `shutdown`/`drain_and_pause` cancel through this slot so a long paste or capture
+    /// aborts at its next checkpoint and restores the clipboard.
     active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// Serializes job admission and channel sends with draining/shutdown.
+    gate: Mutex<GateState>,
 }
 
 impl PlatformWorker {
@@ -189,6 +200,7 @@ impl PlatformWorker {
             tx,
             busy,
             active_cancel: Arc::new(Mutex::new(None)),
+            gate: Mutex::new(GateState::default()),
         }
     }
 
@@ -197,6 +209,7 @@ impl PlatformWorker {
     }
 
     /// Creates a fresh cancellation token for a job and records it as the active one.
+    /// Callers must hold the worker gate.
     fn new_job_cancel(&self) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
         *self
@@ -222,31 +235,40 @@ impl PlatformWorker {
         &self,
         target: focus::TargetWindow,
     ) -> Result<CapturedSelection, CaptureError> {
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(CaptureError::Busy);
-        }
-
-        let cancel = self.new_job_cancel();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(WorkerJob::Capture {
-                target,
-                cancel: Arc::clone(&cancel),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            self.busy.store(false, Ordering::SeqCst);
-            return Err(CaptureError::WorkerUnavailable);
-        }
+        let (cancel, reply_rx) = {
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gate.draining || gate.stopped {
+                return Err(CaptureError::WorkerUnavailable);
+            }
+            if self
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(CaptureError::Busy);
+            }
+            let cancel = self.new_job_cancel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if self
+                .tx
+                .send(WorkerJob::Capture {
+                    target,
+                    cancel: Arc::clone(&cancel),
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                self.busy.store(false, Ordering::SeqCst);
+                return Err(CaptureError::WorkerUnavailable);
+            }
+            (cancel, reply_rx)
+        };
 
         reply_rx.recv_timeout(WORKER_JOB_TIMEOUT).map_err(|_| {
-            // Signal cancellation; do NOT clear `busy` until the worker finishes cleanup.
+            // Signal cancellation of this job only; do NOT clear `busy` until cleanup finishes.
             cancel.store(true, Ordering::SeqCst);
             CaptureError::Failed("capture timed out".to_string())
         })?
@@ -259,29 +281,38 @@ impl PlatformWorker {
         target: focus::TargetWindow,
         text: String,
     ) -> Result<PasteOutcome, CaptureError> {
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(CaptureError::Busy);
-        }
-
-        let cancel = self.new_job_cancel();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(WorkerJob::Paste {
-                target,
-                text,
-                cancel: Arc::clone(&cancel),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            self.busy.store(false, Ordering::SeqCst);
-            return Err(CaptureError::WorkerUnavailable);
-        }
+        let (cancel, reply_rx) = {
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gate.draining || gate.stopped {
+                return Err(CaptureError::WorkerUnavailable);
+            }
+            if self
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(CaptureError::Busy);
+            }
+            let cancel = self.new_job_cancel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if self
+                .tx
+                .send(WorkerJob::Paste {
+                    target,
+                    text,
+                    cancel: Arc::clone(&cancel),
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                self.busy.store(false, Ordering::SeqCst);
+                return Err(CaptureError::WorkerUnavailable);
+            }
+            (cancel, reply_rx)
+        };
 
         reply_rx.recv_timeout(WORKER_JOB_TIMEOUT).map_err(|_| {
             // Signal cancellation so a stalled worker aborts before firing late SendInput(Ctrl+V).
@@ -292,28 +323,37 @@ impl PlatformWorker {
 
     /// Returns focus to `target` without touching the clipboard.
     pub fn restore_focus(&self, target: focus::TargetWindow) -> bool {
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return false;
-        }
-
-        let cancel = self.new_job_cancel();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(WorkerJob::RestoreFocus {
-                target,
-                cancel: Arc::clone(&cancel),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            self.busy.store(false, Ordering::SeqCst);
-            return false;
-        }
+        let (cancel, reply_rx) = {
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gate.draining || gate.stopped {
+                return false;
+            }
+            if self
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return false;
+            }
+            let cancel = self.new_job_cancel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if self
+                .tx
+                .send(WorkerJob::RestoreFocus {
+                    target,
+                    cancel: Arc::clone(&cancel),
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                self.busy.store(false, Ordering::SeqCst);
+                return false;
+            }
+            (cancel, reply_rx)
+        };
 
         reply_rx
             .recv_timeout(Duration::from_secs(1))
@@ -326,55 +366,96 @@ impl PlatformWorker {
     /// Serializes plain clipboard writes on the platform worker so they never race with an active
     /// `ClipboardSnapshot` capture or delayed-render paste.
     pub fn copy_plain_text(&self, text: String) -> Result<(), CaptureError> {
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(CaptureError::ClipboardBusy);
-        }
-
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(WorkerJob::CopyPlain {
-                text,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            self.busy.store(false, Ordering::SeqCst);
-            return Err(CaptureError::WorkerUnavailable);
-        }
+        let reply_rx = {
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gate.draining || gate.stopped {
+                return Err(CaptureError::WorkerUnavailable);
+            }
+            if self
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(CaptureError::ClipboardBusy);
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if self
+                .tx
+                .send(WorkerJob::CopyPlain {
+                    text,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                self.busy.store(false, Ordering::SeqCst);
+                return Err(CaptureError::WorkerUnavailable);
+            }
+            reply_rx
+        };
 
         reply_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|_| CaptureError::ClipboardBusy)?
     }
 
-    /// Cancels the active job, then waits for it (and any queued job) to finish restoring the
-    /// clipboard before the process exits for good.
+    /// Permanently stops admitting jobs, cancels the active job, and waits (bounded) for it to
+    /// finish restoring the clipboard before the process exits.
     pub fn shutdown(&self) {
-        self.cancel_active();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(WorkerJob::Shutdown { reply: reply_tx })
-            .is_ok()
-        {
-            let _ = reply_rx.recv_timeout(WORKER_SHUTDOWN_TIMEOUT);
-        }
+        let reply_rx = {
+            let mut gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.draining = true;
+            gate.stopped = true;
+            self.cancel_active();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if self
+                .tx
+                .send(WorkerJob::Shutdown { reply: reply_tx })
+                .is_err()
+            {
+                return;
+            }
+            reply_rx
+        };
+        let _ = reply_rx.recv_timeout(WORKER_SHUTDOWN_TIMEOUT);
     }
 
-    /// Cancels the active job and waits (bounded) for it to finish and restore the clipboard,
-    /// keeping the worker alive so the app stays usable if the caller's next step (launching the
-    /// installer) fails. `Barrier` is FIFO-queued behind whatever the worker is running.
-    pub fn cancel_active_and_wait(&self) {
-        self.cancel_active();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self.tx.send(WorkerJob::Barrier { reply: reply_tx }).is_ok() {
-            let _ = reply_rx.recv_timeout(WORKER_SHUTDOWN_TIMEOUT);
-        }
+    /// Pauses job admission, cancels the active job, and queues a FIFO `Barrier` behind it, waiting
+    /// (bounded) for the clipboard to be restored. The worker thread stays alive so `resume()` can
+    /// re-open admission if the caller's next step (launching the installer) fails.
+    pub fn drain_and_pause(&self) {
+        let reply_rx = {
+            let mut gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.draining = true;
+            self.cancel_active();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if self
+                .tx
+                .send(WorkerJob::Barrier { reply: reply_tx })
+                .is_err()
+            {
+                return;
+            }
+            reply_rx
+        };
+        let _ = reply_rx.recv_timeout(WORKER_SHUTDOWN_TIMEOUT);
+    }
+
+    /// Re-opens job admission after `drain_and_pause` when the installer launch failed.
+    pub fn resume(&self) {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.draining = false;
     }
 }
 
@@ -392,9 +473,13 @@ fn run_capture(
 
     // 1. Try UI Automation on the focused element (never touching clipboard) unless skipped.
     if !focus::should_skip_uia(&target.process_name)
-        && let Some(text) = uia_reader.read_focused_selection(EDITOR_MAX_INPUT_CHARS, target.pid)
+        && let Some(text) =
+            uia_reader.read_focused_selection(EDITOR_MAX_INPUT_CHARS, target.pid, cancel)
         && !text.is_empty()
     {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CaptureError::Failed("capture cancelled".to_string()));
+        }
         return validate_captured(target, text, CaptureMethod::Uia);
     }
 
@@ -434,10 +519,13 @@ fn run_capture(
     let use_ctrl_shift_c = focus::is_terminal_process(&target.process_name);
     input::send_copy(use_ctrl_shift_c);
 
-    let seq_changed =
-        wait_for_clipboard_change(seq_before, Instant::now() + CLIPBOARD_COPY_TIMEOUT, cancel)
-            || wait_for_clipboard_change(seq_before, Instant::now() + LATE_COPY_GRACE, cancel);
-    if !seq_changed {
+    // Once synthetic Ctrl+C has been sent, keep watching the full bounded copy + grace window even
+    // if cancellation arrives: the target may still handle the copy late, and returning early
+    // would drop the snapshot before restoring the original clipboard.
+    let observed_copy_seq =
+        wait_for_clipboard_change(seq_before, Instant::now() + CLIPBOARD_COPY_TIMEOUT)
+            .or_else(|| wait_for_clipboard_change(seq_before, Instant::now() + LATE_COPY_GRACE));
+    let Some(copy_seq) = observed_copy_seq else {
         // Ctrl+C never changed the clipboard: leave it untouched and skip restoring, which would
         // drop formats outside the allowlist.
         snapshot.disarm();
@@ -446,45 +534,48 @@ fn run_capture(
         } else {
             CaptureError::NothingSelected
         });
-    }
+    };
+
     if cancel.load(Ordering::SeqCst) {
-        // Ctrl+C did change the clipboard before cancellation: put the snapshot back (guarded by
-        // the current sequence) so cancelling never leaves the original clipboard lost.
-        let expected = clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS)
-            .map(|read| read.sequence)
-            .unwrap_or_else(|_| clipboard::sequence_number());
-        if let Err(err) = snapshot.restore_if_sequence(expected) {
+        // The target copy landed before cancellation: put the snapshot back, guarded by the
+        // sequence we observed for that copy (if another app copied since, skip and keep its data).
+        if let Err(err) = snapshot.restore_if_sequence(copy_seq) {
             log::warn!("failed restoring clipboard after cancelled capture: {err}");
         }
         return Err(CaptureError::Failed("capture cancelled".to_string()));
     }
 
-    let (read_res, expected_restore_seq) =
-        match clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS) {
-            Ok(read) => {
-                let sequence = read.sequence;
-                let res = if read.too_large {
-                    Err(clipboard::ClipboardError::TooLarge {
-                        char_count: EDITOR_MAX_INPUT_CHARS.saturating_add(1),
-                    })
-                } else {
-                    Ok(read.text)
-                };
-                (res, sequence)
-            }
-            Err(err) => (Err(err), seq_before),
-        };
+    let (read_res, clipboard_changed) = match clipboard::read_unicode_text(EDITOR_MAX_INPUT_CHARS) {
+        Ok(read) if read.sequence == copy_seq => {
+            let res = if read.too_large {
+                Err(clipboard::ClipboardError::TooLarge {
+                    char_count: EDITOR_MAX_INPUT_CHARS.saturating_add(1),
+                })
+            } else {
+                Ok(read.text)
+            };
+            (Some(res), false)
+        }
+        // Another app replaced the clipboard between the target copy and our read: never adopt
+        // its content as the target selection; restoring with `copy_seq` will skip/keep it.
+        Ok(_) => (None, true),
+        Err(err) => (Some(Err(err)), false),
+    };
 
-    // Restore the original clipboard only while its sequence still matches the state we observed
-    // (the target copy we read). If another app replaced the clipboard meanwhile,
-    // `restore_if_sequence` skips and disarms so the newer content survives.
-    if let Err(err) = snapshot.restore_if_sequence(expected_restore_seq) {
+    // Restore the original clipboard only while its sequence still equals the target copy we
+    // observed. If another app replaced the clipboard meanwhile, `restore_if_sequence` skips and
+    // disarms so the newer content survives.
+    if let Err(err) = snapshot.restore_if_sequence(copy_seq) {
         log::warn!("failed restoring clipboard after capture: {err}");
+    }
+    if clipboard_changed {
+        return Err(CaptureError::ClipboardChanged);
     }
 
     let captured_text = match read_res {
-        Ok(text) => text,
-        Err(err) => return Err(map_clip_err(err)),
+        Some(Ok(text)) => text,
+        Some(Err(err)) => return Err(map_clip_err(err)),
+        None => None,
     };
     match captured_text {
         Some(text) if !text.is_empty() => validate_captured(target, text, CaptureMethod::Clipboard),
@@ -492,15 +583,16 @@ fn run_capture(
     }
 }
 
-/// Waits until the clipboard sequence differs from `seq_before` or `deadline`/cancel stops the
-/// wait. The sequence is checked before cancel so a copy that already landed is still observed.
-fn wait_for_clipboard_change(seq_before: u32, deadline: Instant, cancel: &AtomicBool) -> bool {
+/// Waits until the clipboard sequence differs from `seq_before` (returning the observed sequence)
+/// or `deadline` passes (returning `None`).
+fn wait_for_clipboard_change(seq_before: u32, deadline: Instant) -> Option<u32> {
     loop {
-        if clipboard::sequence_number() != seq_before {
-            return true;
+        let current = clipboard::sequence_number();
+        if current != seq_before {
+            return Some(current);
         }
-        if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
-            return false;
+        if Instant::now() >= deadline {
+            return None;
         }
         std::thread::sleep(Duration::from_millis(10));
     }

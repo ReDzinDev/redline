@@ -166,7 +166,7 @@ fn build_log_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 
 fn on_hotkey_pressed(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if state.hotkey_paused.load(Ordering::SeqCst) {
+    if state.hotkey_paused.load(Ordering::SeqCst) || state.quitting.load(Ordering::SeqCst) {
         return;
     }
 
