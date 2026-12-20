@@ -9,19 +9,29 @@ export const COPIED_RESET_MS = 2000;
 export function useCopiedFlag<K = true>(resetMs = COPIED_RESET_MS) {
   const [copiedKey, setCopiedKey] = useState<K | null>(null);
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
   }, []);
-  useEffect(() => clearTimer, [clearTimer]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimer();
+    };
+  }, [clearTimer]);
   const resetCopied = useCallback(() => {
+    if (!mountedRef.current) return;
     clearTimer();
     setCopiedKey(null);
   }, [clearTimer]);
   const markCopied = useCallback(
     (key: K) => {
+      // A copy promise can resolve after unmount (e.g. clicking Copy then switching tabs).
+      if (!mountedRef.current) return;
       setCopiedKey(key);
       clearTimer();
       timerRef.current = window.setTimeout(() => {

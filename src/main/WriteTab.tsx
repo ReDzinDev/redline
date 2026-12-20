@@ -464,7 +464,7 @@ export function WriteTab({
             lints={effectiveLints}
             ignoredIds={ignoredIds}
             canUndo={undoStack.length > 0}
-            showNoIssuesWhenEmpty
+            showNoIssuesWhenEmpty={hasText && !overLimit}
             onApply={handleApplyLint}
             onIgnore={(id) =>
               setIgnoredIds((prev) => {

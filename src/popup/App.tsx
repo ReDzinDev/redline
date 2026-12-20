@@ -191,6 +191,10 @@ export function PopupApp() {
       // Session ids only grow; ignore a stale Ready/Error event from an older session that
       // raced a newer Capturing event.
       if (evt.sessionId < sessionIdRef.current) return;
+      if (evt.sessionId !== sessionIdRef.current) {
+        // A new session's accepts must not be blocked by an older session's in-flight accept.
+        acceptInFlightRef.current = false;
+      }
       sessionIdRef.current = evt.sessionId;
       aiRequestIdRef.current += 1;
       lintRequestIdRef.current += 1;
@@ -431,7 +435,8 @@ export function PopupApp() {
         fallbackNoticeKindRef.current = "error";
         setFallbackNotice({ kind: "error", text: headline });
       } finally {
-        acceptInFlightRef.current = false;
+        // Only release the lock if no newer session has taken it over meanwhile.
+        if (sessionIdRef.current === sessionAtStart) acceptInFlightRef.current = false;
       }
     },
     [],

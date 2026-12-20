@@ -52,6 +52,10 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../lib/ipc", () => ({
   isApiError: (v: unknown) => typeof v === "object" && v !== null && "code" in v,
+  toApiError: (err: unknown) =>
+    typeof err === "object" && err !== null && "code" in err
+      ? err
+      : { code: "ai_unexpected", detail: String(err), retryAfterSecs: null },
   ...mocks,
 }));
 

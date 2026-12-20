@@ -56,6 +56,8 @@ export function MainApp() {
   const [draftRevision, setDraftRevision] = useState(0);
 
   const activeTabRef = useRef<MainTab>("write");
+  // Monotonic version so an older focus refresh cannot overwrite a newer settings save.
+  const settingsRequestRef = useRef(0);
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
@@ -72,8 +74,11 @@ export function MainApp() {
   // when this window regains focus so open tabs show the persisted values.
   useEffect(() => {
     const refreshSettings = () => {
+      const requestId = ++settingsRequestRef.current;
       getSettings()
-        .then(setSettings)
+        .then((loaded) => {
+          if (settingsRequestRef.current === requestId) setSettings(loaded);
+        })
         .catch(() => {});
     };
     window.addEventListener("focus", refreshSettings);
@@ -211,6 +216,7 @@ export function MainApp() {
             autostartEnabled,
             welcomeCompleted: true,
           });
+          settingsRequestRef.current += 1;
           setSettings({ ...settings, welcomeCompleted: true });
         }}
       />
@@ -294,10 +300,14 @@ export function MainApp() {
             draftRevision={draftRevision}
             recentCustom={settings.recentCustomInstructions}
             onTextChange={handleEditorTextChange}
-            onRecentCustomChange={(next) =>
-              setSettings((prev) => (prev ? { ...prev, recentCustomInstructions: next } : prev))
-            }
-            onSettingsChange={setSettings}
+            onRecentCustomChange={(next) => {
+              settingsRequestRef.current += 1;
+              setSettings((prev) => (prev ? { ...prev, recentCustomInstructions: next } : prev));
+            }}
+            onSettingsChange={(next) => {
+              settingsRequestRef.current += 1;
+              setSettings(next);
+            }}
             onOpenSettings={() => navigateTab("settings")}
           />
         )}
@@ -329,6 +339,7 @@ export function MainApp() {
               )
             }
             onSettingsChange={(next) => {
+              settingsRequestRef.current += 1;
               if (next.provider !== settings.provider) {
                 refreshModelsForProvider(next.provider);
               }

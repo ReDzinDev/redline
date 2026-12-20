@@ -57,7 +57,7 @@ export function LintCardList({
     });
   }
 
-  const checking = loading && lints.length === 0;
+  const checking = loading;
 
   if (!english && !checking) {
     return <p className="text-xs text-ink-muted">{MESSAGES.grammar.englishOnly}</p>;
@@ -83,7 +83,7 @@ export function LintCardList({
                   ? MESSAGES.grammar.checkFailed
                   : MESSAGES.grammar.noIssues}
           </span>
-          {onToggleCollapse && visible.length > 0 && (
+          {onToggleCollapse && !checking && visible.length > 0 && (
             <button
               type="button"
               aria-expanded={!collapsed}
@@ -110,7 +110,7 @@ export function LintCardList({
               {MESSAGES.grammar.undo}
             </button>
           )}
-          {fixableCount >= 2 && (
+          {!checking && fixableCount >= 2 && (
             <button
               type="button"
               title={MESSAGES.grammar.fixAllTitle}
