@@ -11,6 +11,7 @@ use harper_core::{Dialect, DictWordMetadata, Document, LintContext, Span, TokenK
 
 use crate::ai::prompts::normalize_line_endings;
 use crate::dto::{LintDto, LintResponseDto, SuggestionDto};
+use crate::sync::MutexExt;
 
 struct GrammarConfig {
     dialect: Dialect,
@@ -97,10 +98,7 @@ impl GrammarEngine {
 
     pub fn set_dialect(&self, dialect_name: &str) {
         let next = parse_dialect(dialect_name);
-        let mut cfg = self
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cfg = self.config.lock_ok();
         if cfg.dialect != next {
             cfg.dialect = next;
             cfg.revision = cfg.revision.saturating_add(1);
@@ -109,10 +107,7 @@ impl GrammarEngine {
     }
 
     pub fn set_personal_dictionary(&self, words: Vec<String>) {
-        let mut cfg = self
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cfg = self.config.lock_ok();
         if cfg.personal_dictionary != words {
             cfg.personal_dictionary = words;
             cfg.revision = cfg.revision.saturating_add(1);
@@ -124,10 +119,7 @@ impl GrammarEngine {
     }
 
     pub fn set_disabled_rules(&self, rules: Vec<String>) {
-        let mut cfg = self
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cfg = self.config.lock_ok();
         if cfg.disabled_rules != rules {
             cfg.disabled_rules = rules;
             cfg.revision = cfg.revision.saturating_add(1);
@@ -150,10 +142,7 @@ impl GrammarEngine {
         }
 
         let (target_revision, target_dialect, target_words, target_disabled) = {
-            let cfg = self
-                .config
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cfg = self.config.lock_ok();
             (
                 cfg.revision,
                 cfg.dialect,
@@ -162,10 +151,7 @@ impl GrammarEngine {
             )
         };
 
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.inner.lock_ok();
 
         let state = guard.get_or_insert_with(|| {
             let init_start = Instant::now();

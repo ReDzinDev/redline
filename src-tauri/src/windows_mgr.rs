@@ -13,6 +13,7 @@ use crate::app_info::{
 };
 use crate::platform::placement;
 use crate::popup_state::BlurAction;
+use crate::sync::MutexExt;
 
 /// Navigation guard: rejects any URL that does not belong to Redline's exact bundled app origin.
 /// CSP cannot prevent top-level navigation, so every webview attaches this check.
@@ -90,10 +91,7 @@ pub fn open_or_focus_main(app: &AppHandle) -> tauri::Result<()> {
 pub fn open_main_on_tab(app: &AppHandle, tab: &str) -> tauri::Result<()> {
     let already_open = app.get_webview_window(WINDOW_MAIN).is_some();
     if !already_open {
-        *app.state::<AppState>()
-            .pending_main_tab
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tab.to_string());
+        *app.state::<AppState>().pending_main_tab.lock_ok() = Some(tab.to_string());
     }
     open_or_focus_main(app)?;
     if already_open {
@@ -139,14 +137,8 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
             api.prevent_close();
             let state = app_handle.state::<AppState>();
             crate::cancel_inflight(&state, WINDOW_POPUP);
-            *state
-                .active_capture
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            *state
-                .pending_too_long_draft
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state.active_capture.lock_ok() = None;
+            *state.pending_too_long_draft.lock_ok() = None;
             hide_popup(&app_handle);
         }
         WindowEvent::Focused(false) => {
@@ -172,11 +164,7 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
                 return;
             }
             let state = app_handle.state::<AppState>();
-            let restored = state
-                .popup
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .on_os_restored(Instant::now());
+            let restored = state.popup.lock_ok().on_os_restored(Instant::now());
             if let Some(pending_expand) = restored {
                 let focus_app = app_handle.clone();
                 let _ = app_handle.run_on_main_thread(move || {
@@ -194,18 +182,10 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
             let state = app_handle.state::<AppState>();
             if size.width == 0 && size.height == 0 {
                 if is_popup_minimized(&app_handle) {
-                    state
-                        .popup
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .mark_minimized();
+                    state.popup.lock_ok().mark_minimized();
                 }
             } else if !is_popup_minimized(&app_handle) {
-                let restored = state
-                    .popup
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .on_os_restored(Instant::now());
+                let restored = state.popup.lock_ok().on_os_restored(Instant::now());
                 if let Some(pending_expand) = restored {
                     let restore_app = app_handle.clone();
                     let _ = app_handle.run_on_main_thread(move || {
@@ -337,12 +317,8 @@ fn schedule_popup_blur_check(app: &AppHandle, delay: Duration) {
                 BlurAction::Minimize => minimize_popup(&check_app, false),
                 BlurAction::Dismiss => {
                     crate::cancel_inflight(&st, WINDOW_POPUP);
-                    *st.active_capture
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    *st.pending_too_long_draft
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    *st.active_capture.lock_ok() = None;
+                    *st.pending_too_long_draft.lock_ok() = None;
                     hide_popup(&check_app);
                 }
             }
@@ -386,11 +362,7 @@ pub fn is_popup_foreground(app: &AppHandle) -> bool {
 /// Minimizes the popup to the taskbar without cancelling in-flight AI work or clearing capture
 /// state, so the user can inspect underlying text and restore their progress later.
 pub fn minimize_popup(app: &AppHandle, yield_focus: bool) {
-    app.state::<AppState>()
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .mark_minimized();
+    app.state::<AppState>().popup.lock_ok().mark_minimized();
 
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -415,8 +387,7 @@ pub fn restore_popup(app: &AppHandle) {
     let pending_expand = app
         .state::<AppState>()
         .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_ok()
         .restore_from_minimized(Instant::now());
 
     let app_handle = app.clone();
@@ -444,11 +415,7 @@ pub fn show_popup_for_capture(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     };
 
-    app.state::<AppState>()
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .begin_capture();
+    app.state::<AppState>().popup.lock_ok().begin_capture();
     set_popup_webview_state(&window, true);
 
     if let (Ok(hwnd), Some((cx, cy, work))) = (window.hwnd(), placement::cursor_monitor_work_area())
@@ -542,10 +509,7 @@ pub fn resize_popup(app: &AppHandle, expanded: bool) -> tauri::Result<()> {
 
     {
         let state = app.state::<AppState>();
-        let mut popup = state
-            .popup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut popup = state.popup.lock_ok();
         if popup.is_minimized() || is_popup_minimized(app) {
             popup.queue_pending_expand(expanded);
             return Ok(());
@@ -587,11 +551,7 @@ pub fn resize_popup(app: &AppHandle, expanded: bool) -> tauri::Result<()> {
 /// Hides the popup on the UI thread via Win32 `SW_HIDE`, syncs `tao`'s visibility flag,
 /// and switches WebView2 into invisible low-memory mode.
 pub fn hide_popup(app: &AppHandle) {
-    app.state::<AppState>()
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .hide();
+    app.state::<AppState>().popup.lock_ok().hide();
 
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -602,11 +562,7 @@ pub fn hide_popup(app: &AppHandle) {
 /// Async helper for Tokio command handlers: waits for the UI thread to finish hiding the popup
 /// before restoring focus to the target window and simulating Ctrl+V.
 pub async fn hide_popup_and_wait(app: &AppHandle) {
-    app.state::<AppState>()
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .hide();
+    app.state::<AppState>().popup.lock_ok().hide();
 
     let (tx, rx) = std::sync::mpsc::channel();
     let app_handle = app.clone();

@@ -18,27 +18,9 @@ Select text anywhere on Windows, press **`Ctrl+Alt+G`**, fix typos offline with 
 
 ## Install & Build from Source
 
-Unsigned Windows installer builds are published on GitHub Releases or can be built directly from source below. Until an Authenticode certificate is configured, Windows SmartScreen may prompt before running the installer.
+Unsigned Windows installer builds are published on GitHub Releases or can be built directly from source. Until an Authenticode certificate is configured, Windows SmartScreen may prompt before running the installer.
 
-### Prerequisites
-
-- Windows 10 or Windows 11 (x64)
-- [Rust](https://rustup.rs/) stable toolchain (`rust-toolchain.toml` pins `stable` with `rustfmt` and `clippy`)
-- [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload (uses Windows' built-in Schannel TLS — no NASM or CMake required)
-- [Node.js](https://nodejs.org/) 24+ and [`pnpm`](https://pnpm.io/) (`pnpm@12`)
-
-### Run locally
-
-```powershell
-pnpm install
-pnpm tauri dev
-```
-
-### Build a release binary
-
-```powershell
-pnpm tauri build
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md#prerequisites) for prerequisites, local development (`pnpm tauri dev`), and automated checks; `pnpm tauri build` produces a release binary.
 
 ## AI Provider Setup (Optional)
 

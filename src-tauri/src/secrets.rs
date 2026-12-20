@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::ai::provider::ProviderKind;
 use crate::app_info::KEYRING_SERVICE;
+use crate::sync::MutexExt;
 
 #[derive(Debug, Error)]
 pub enum SecretError {
@@ -67,9 +68,7 @@ pub fn get_api_key_for(provider: ProviderKind) -> Result<Option<String>, SecretE
     let Some(user) = provider.keyring_user() else {
         return Ok(None);
     };
-    let _guard = secret_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = secret_lock().lock_ok();
     let entry = open_entry(user)?;
     match entry.get_password() {
         Ok(secret) => {
@@ -93,9 +92,7 @@ pub fn set_api_key_for(provider: ProviderKind, key: &str) -> Result<(), SecretEr
     if trimmed.is_empty() {
         return delete_api_key_for(provider);
     }
-    let _guard = secret_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = secret_lock().lock_ok();
     let entry = open_entry(user)?;
     entry
         .set_password(trimmed)
@@ -106,9 +103,7 @@ pub fn delete_api_key_for(provider: ProviderKind) -> Result<(), SecretError> {
     let Some(user) = provider.keyring_user() else {
         return Ok(());
     };
-    let _guard = secret_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = secret_lock().lock_ok();
     let entry = open_entry(user)?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),

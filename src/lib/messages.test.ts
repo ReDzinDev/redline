@@ -11,6 +11,9 @@ describe("formatCaptureError", () => {
     expect(formatCaptureError("clipboard_busy")).toBe(MESSAGES.captureErrors.clipboard_busy);
     expect(formatCaptureError("clipboard_changed")).toBe(MESSAGES.captureErrors.clipboard_changed);
     expect(formatCaptureError("unknown_code")).toBe(MESSAGES.captureErrors.default);
+    for (const code of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
+      expect(formatCaptureError(code)).toBe(MESSAGES.captureErrors.default);
+    }
   });
 });
 
@@ -119,6 +122,16 @@ describe("formatApiError", () => {
       const formatted = formatApiError({ code, detail: "detail", retryAfterSecs: null });
       expect(formatted.headline).not.toBe("Something went wrong.");
       expect(formatted.headline.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("falls back to the default copy for prototype property names", () => {
+    for (const code of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
+      expect(formatApiError({ code, detail: "detail", retryAfterSecs: null })).toEqual({
+        headline: "Something went wrong.",
+        detail: "detail",
+        nextStep: "retry",
+      });
     }
   });
 });

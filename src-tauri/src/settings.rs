@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +8,7 @@ use crate::app_info::{
     CUSTOM_INSTRUCTION_MAX_CHARS, DEFAULT_HOTKEY, DEFAULT_LMSTUDIO_BASE_URL, DEFAULT_MODEL,
     DEFAULT_OLLAMA_BASE_URL,
 };
-use crate::storage::write_atomic_json;
+use crate::storage::{JsonFileLoad, load_json_file, write_atomic_json};
 
 pub const SETTINGS_VERSION: u32 = 1;
 pub const MAX_RECENT_CUSTOM_INSTRUCTIONS: usize = 5;
@@ -129,6 +128,18 @@ pub fn normalize_theme(raw: &str) -> &'static str {
         "light" => "light",
         "dark" => "dark",
         _ => "system",
+    }
+}
+
+pub fn normalize_dialect(raw: &str) -> &'static str {
+    // Accept the same aliases as `grammar::parse_dialect` so load-time normalization never
+    // changes a dialect the grammar engine would have honored.
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "british" | "gb" | "uk" => "british",
+        "canadian" | "ca" => "canadian",
+        "australian" | "au" => "australian",
+        "indian" | "in" => "indian",
+        _ => "american",
     }
 }
 
@@ -280,113 +291,79 @@ pub fn settings_path(config_dir: &Path) -> PathBuf {
 /// Loads settings from `path`. Never crashes on corrupt JSON: renames the broken file
 /// to `settings.bad.json` and returns defaults with `recovered_from_corrupt = true`.
 pub fn load_from_path(path: &Path) -> LoadedSettings {
-    if !path.exists() {
-        return LoadedSettings {
-            settings: Settings::default(),
-            recovered_from_corrupt: false,
-        };
-    }
-
-    if let Ok(meta) = fs::metadata(path)
-        && meta.len() > MAX_SETTINGS_FILE_BYTES
-    {
-        log::warn!(
-            "settings file exceeds size cap ({} bytes); backing up and loading defaults",
-            meta.len()
-        );
-        backup_corrupt_file(path);
-        return LoadedSettings {
-            settings: Settings::default(),
-            recovered_from_corrupt: true,
-        };
-    }
-
-    match fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
-            Ok(mut parsed) => {
-                if parsed.version < SETTINGS_VERSION {
-                    parsed.version = SETTINGS_VERSION;
-                }
-                if parsed.hotkey.trim().is_empty() {
-                    parsed.hotkey = DEFAULT_HOTKEY.to_string();
-                }
-                if parsed.model.trim().is_empty() {
-                    parsed.model = DEFAULT_MODEL.to_string();
-                }
-                parsed.provider = ProviderKind::parse(&parsed.provider).as_str().to_string();
-                parsed.theme = normalize_theme(&parsed.theme).to_string();
-                if parsed.ollama_base_url.trim().is_empty() {
-                    parsed.ollama_base_url = DEFAULT_OLLAMA_BASE_URL.to_string();
-                }
-                if parsed.lmstudio_base_url.trim().is_empty() {
-                    parsed.lmstudio_base_url = DEFAULT_LMSTUDIO_BASE_URL.to_string();
-                }
-                parsed
-                    .recent_custom_instructions
-                    .truncate(MAX_RECENT_CUSTOM_INSTRUCTIONS);
-                for item in &mut parsed.recent_custom_instructions {
-                    *item = item.chars().take(CUSTOM_INSTRUCTION_MAX_CHARS).collect();
-                }
-                let mut clean_dict = Vec::new();
-                for word in parsed.personal_dictionary {
-                    if let Ok(valid) = sanitize_dictionary_word(&word)
-                        && !clean_dict
-                            .iter()
-                            .any(|w: &String| w.eq_ignore_ascii_case(&valid))
-                    {
-                        clean_dict.push(valid);
-                        if clean_dict.len() >= MAX_DICTIONARY_WORDS {
-                            break;
-                        }
-                    }
-                }
-                clean_dict.sort_by_key(|a| a.to_ascii_lowercase());
-                parsed.personal_dictionary = clean_dict;
-
-                let mut clean_rules = Vec::new();
-                for rule in parsed.disabled_lint_rules {
-                    if let Ok(valid) = sanitize_lint_rule_name(&rule)
-                        && !clean_rules.contains(&valid)
-                    {
-                        clean_rules.push(valid);
-                        if clean_rules.len() >= MAX_DISABLED_LINT_RULES {
-                            break;
-                        }
-                    }
-                }
-                clean_rules.sort();
-                parsed.disabled_lint_rules = clean_rules;
-
-                LoadedSettings {
-                    settings: parsed,
-                    recovered_from_corrupt: false,
-                }
-            }
-            Err(err) => {
-                log::warn!(
-                    "settings JSON invalid (kind={:?} line={} col={}); backing up and loading defaults",
-                    err.classify(),
-                    err.line(),
-                    err.column()
-                );
-                backup_corrupt_file(path);
-                LoadedSettings {
-                    settings: Settings::default(),
-                    recovered_from_corrupt: true,
-                }
-            }
-        },
-        Err(err) => {
-            log::warn!(
-                "failed reading settings file ({}); loading defaults",
-                err.kind()
-            );
-            backup_corrupt_file(path);
-            LoadedSettings {
+    let mut parsed = match load_json_file::<Settings>(path, MAX_SETTINGS_FILE_BYTES, "settings") {
+        JsonFileLoad::Loaded { value, .. } => value,
+        JsonFileLoad::Missing { .. } => {
+            return LoadedSettings {
+                settings: Settings::default(),
+                recovered_from_corrupt: false,
+            };
+        }
+        JsonFileLoad::Corrupt => {
+            return LoadedSettings {
                 settings: Settings::default(),
                 recovered_from_corrupt: true,
+            };
+        }
+    };
+
+    if parsed.version < SETTINGS_VERSION {
+        parsed.version = SETTINGS_VERSION;
+    }
+    if parsed.hotkey.trim().is_empty() {
+        parsed.hotkey = DEFAULT_HOTKEY.to_string();
+    }
+    if parsed.model.trim().is_empty() {
+        parsed.model = DEFAULT_MODEL.to_string();
+    }
+    parsed.provider = ProviderKind::parse(&parsed.provider).as_str().to_string();
+    parsed.dialect = normalize_dialect(&parsed.dialect).to_string();
+    parsed.theme = normalize_theme(&parsed.theme).to_string();
+    if parsed.ollama_base_url.trim().is_empty() {
+        parsed.ollama_base_url = DEFAULT_OLLAMA_BASE_URL.to_string();
+    }
+    if parsed.lmstudio_base_url.trim().is_empty() {
+        parsed.lmstudio_base_url = DEFAULT_LMSTUDIO_BASE_URL.to_string();
+    }
+    parsed
+        .recent_custom_instructions
+        .truncate(MAX_RECENT_CUSTOM_INSTRUCTIONS);
+    for item in &mut parsed.recent_custom_instructions {
+        *item = item.chars().take(CUSTOM_INSTRUCTION_MAX_CHARS).collect();
+    }
+    let mut clean_dict = Vec::new();
+    for word in parsed.personal_dictionary {
+        if let Ok(valid) = sanitize_dictionary_word(&word)
+            && !clean_dict
+                .iter()
+                .any(|w: &String| w.eq_ignore_ascii_case(&valid))
+        {
+            clean_dict.push(valid);
+            if clean_dict.len() >= MAX_DICTIONARY_WORDS {
+                break;
             }
         }
+    }
+    clean_dict.sort_by_key(|a| a.to_ascii_lowercase());
+    parsed.personal_dictionary = clean_dict;
+
+    let mut clean_rules = Vec::new();
+    for rule in parsed.disabled_lint_rules {
+        if let Ok(valid) = sanitize_lint_rule_name(&rule)
+            && !clean_rules.contains(&valid)
+        {
+            clean_rules.push(valid);
+            if clean_rules.len() >= MAX_DISABLED_LINT_RULES {
+                break;
+            }
+        }
+    }
+    clean_rules.sort();
+    parsed.disabled_lint_rules = clean_rules;
+
+    LoadedSettings {
+        settings: parsed,
+        recovered_from_corrupt: false,
     }
 }
 
@@ -396,27 +373,11 @@ pub fn save_to_path(path: &Path, settings: &Settings) -> std::io::Result<()> {
     write_atomic_json(path, &serialized)
 }
 
-fn backup_corrupt_file(path: &Path) {
-    let bad_path = path.with_file_name("settings.bad.json");
-    if let Err(err) = fs::rename(path, &bad_path) {
-        log::warn!("could not rename corrupt settings file: {}", err.kind());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("redline_settings_{label}_{nanos}"));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
+    use crate::storage::test_util::temp_dir;
+    use std::fs;
 
     #[test]
     fn missing_file_returns_defaults() {

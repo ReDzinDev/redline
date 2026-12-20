@@ -378,20 +378,10 @@ export const MESSAGES = {
 } as const;
 
 export function formatCaptureError(code: string): string {
-  switch (code) {
-    case "nothing_selected":
-      return MESSAGES.captureErrors.nothing_selected;
-    case "elevated_target":
-      return MESSAGES.captureErrors.elevated_target;
-    case "selection_too_long":
-      return MESSAGES.captureErrors.selection_too_long;
-    case "clipboard_busy":
-      return MESSAGES.captureErrors.clipboard_busy;
-    case "clipboard_changed":
-      return MESSAGES.captureErrors.clipboard_changed;
-    default:
-      return MESSAGES.captureErrors.default;
-  }
+  const errors: Readonly<Record<string, string>> = MESSAGES.captureErrors;
+  return Object.prototype.hasOwnProperty.call(errors, code)
+    ? (errors[code] ?? MESSAGES.captureErrors.default)
+    : MESSAGES.captureErrors.default;
 }
 
 export type ErrorNextStep =
@@ -402,226 +392,115 @@ export type ErrorNextStep =
   | "credits"
   | "none";
 
+interface ApiErrorCopy {
+  headline: string | ((err: ApiErrorDto) => string);
+  nextStep: ErrorNextStep;
+  /** Guidance-only errors omit the provider detail. */
+  noDetail?: boolean;
+}
+
+const API_ERROR_COPY: Record<string, ApiErrorCopy> = {
+  ai_no_key: {
+    headline: "Add an API key in Settings to use AI actions. Grammar checks work without one.",
+    nextStep: "settings",
+    noDetail: true,
+  },
+  ai_bad_request: { headline: "The AI provider couldn't run this request.", nextStep: "settings" },
+  ai_unauthorized: {
+    headline: "The provider didn't accept the key. If the key is correct, try again in a minute.",
+    nextStep: "settings",
+  },
+  ai_key_unverified: {
+    headline: "Couldn't verify the OpenRouter key right now. Try again in a minute.",
+    nextStep: "retry",
+  },
+  ai_payment_required: {
+    headline: "Out of credits or over this key's limit.",
+    nextStep: "credits",
+  },
+  ai_forbidden: { headline: "The provider blocked this request.", nextStep: "try_another_model" },
+  ai_no_provider: {
+    headline: "No provider for this model meets your privacy settings, or it's unavailable.",
+    nextStep: "settings",
+  },
+  ai_rate_limited: {
+    headline: (err) =>
+      err.retryAfterSecs !== null
+        ? `Rate limited. Try again in ${err.retryAfterSecs} s.`
+        : "Rate limited. Try again in a moment.",
+    nextStep: "retry",
+  },
+  ai_bad_gateway: {
+    headline: "This model isn't responding right now.",
+    nextStep: "retry_or_model",
+  },
+  ai_network: { headline: "Can't reach the AI provider or it took too long.", nextStep: "retry" },
+  ai_cut_off: { headline: "The result was cut off.", nextStep: "retry" },
+  ai_mid_stream: { headline: "The result was cut off.", nextStep: "retry" },
+  ai_empty: { headline: "The model returned nothing.", nextStep: "retry", noDetail: true },
+  selection_too_long: {
+    headline: MESSAGES.captureErrors.selection_too_long,
+    nextStep: "none",
+  },
+  clipboard_busy: { headline: MESSAGES.captureErrors.clipboard_busy, nextStep: "retry" },
+  clipboard_changed: {
+    headline: "Your clipboard changed while capturing or pasting. Try again.",
+    nextStep: "retry",
+  },
+  paste_failed: { headline: "Couldn't paste into the target app.", nextStep: "none" },
+  accept_stale: {
+    headline: "That result is no longer active. Capture the text again to paste it.",
+    nextStep: "none",
+  },
+  accept_in_progress: { headline: "A paste is already in progress.", nextStep: "none" },
+  empty_accept: { headline: "There's nothing to paste.", nextStep: "none", noDetail: true },
+  invalid_model: { headline: "Choose a valid model ID.", nextStep: "settings" },
+  invalid_provider: { headline: "Choose a supported AI provider.", nextStep: "settings" },
+  invalid_dictionary_word: {
+    headline: "Enter a single word containing letters.",
+    nextStep: "none",
+  },
+  invalid_lint_rule: { headline: "Couldn't update that grammar rule.", nextStep: "none" },
+  invalid_action: { headline: "Couldn't run that action.", nextStep: "none" },
+  hotkey_invalid: { headline: MESSAGES.settings.hotkeyInvalid, nextStep: "none" },
+  hotkey_conflict: {
+    headline: (err) => MESSAGES.settings.hotkeyConflict(err.detail ?? "That shortcut"),
+    nextStep: "none",
+    noDetail: true,
+  },
+  secret_store_error: {
+    headline: "Windows Credential Manager returned an error.",
+    nextStep: "settings",
+  },
+  settings_save_failed: { headline: "Couldn't save settings.", nextStep: "none" },
+  autostart_error: {
+    headline: "Couldn't update the Windows startup setting.",
+    nextStep: "none",
+  },
+  history_error: { headline: "Couldn't update local history.", nextStep: "none" },
+  usage_error: { headline: "Couldn't update local usage statistics.", nextStep: "none" },
+  updater_error: {
+    headline: "Couldn't complete the update check or install.",
+    nextStep: "retry",
+  },
+  opener_error: { headline: "Couldn't open that link or folder.", nextStep: "none" },
+  lint_failed: { headline: "Grammar check couldn't complete.", nextStep: "retry" },
+};
+
 export function formatApiError(err: ApiErrorDto): {
   headline: string;
   detail: string | null;
   nextStep: ErrorNextStep;
 } {
-  switch (err.code) {
-    case "ai_no_key":
-      return {
-        headline: "Add an API key in Settings to use AI actions. Grammar checks work without one.",
-        detail: null,
-        nextStep: "settings",
-      };
-    case "ai_bad_request":
-      return {
-        headline: "The AI provider couldn't run this request.",
-        detail: err.detail,
-        nextStep: "settings",
-      };
-    case "ai_unauthorized":
-      return {
-        headline:
-          "The provider didn't accept the key. If the key is correct, try again in a minute.",
-        detail: err.detail,
-        nextStep: "settings",
-      };
-    case "ai_key_unverified":
-      return {
-        headline: "Couldn't verify the OpenRouter key right now. Try again in a minute.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    case "ai_payment_required":
-      return {
-        headline: "Out of credits or over this key's limit.",
-        detail: err.detail,
-        nextStep: "credits",
-      };
-    case "ai_forbidden":
-      return {
-        headline: "The provider blocked this request.",
-        detail: err.detail,
-        nextStep: "try_another_model",
-      };
-    case "ai_no_provider":
-      return {
-        headline: "No provider for this model meets your privacy settings, or it's unavailable.",
-        detail: err.detail,
-        nextStep: "settings",
-      };
-    case "ai_rate_limited":
-      return {
-        headline:
-          err.retryAfterSecs !== null
-            ? `Rate limited. Try again in ${err.retryAfterSecs} s.`
-            : "Rate limited. Try again in a moment.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    case "ai_bad_gateway":
-      return {
-        headline: "This model isn't responding right now.",
-        detail: err.detail,
-        nextStep: "retry_or_model",
-      };
-    case "ai_network":
-      return {
-        headline: "Can't reach the AI provider or it took too long.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    case "ai_cut_off":
-    case "ai_mid_stream":
-      return {
-        headline: "The result was cut off.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    case "ai_empty":
-      return {
-        headline: "The model returned nothing.",
-        detail: null,
-        nextStep: "retry",
-      };
-    case "selection_too_long":
-      return {
-        headline: MESSAGES.captureErrors.selection_too_long,
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "clipboard_busy":
-      return {
-        headline: MESSAGES.captureErrors.clipboard_busy,
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    case "clipboard_changed":
-      return {
-        headline: "Your clipboard changed while capturing or pasting. Try again.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    case "paste_failed":
-      return {
-        headline: "Couldn't paste into the target app.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "accept_stale":
-      return {
-        headline: "That result is no longer active. Capture the text again to paste it.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "accept_in_progress":
-      return {
-        headline: "A paste is already in progress.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "empty_accept":
-      return {
-        headline: "There's nothing to paste.",
-        detail: null,
-        nextStep: "none",
-      };
-    case "invalid_model":
-      return {
-        headline: "Choose a valid model ID.",
-        detail: err.detail,
-        nextStep: "settings",
-      };
-    case "invalid_provider":
-      return {
-        headline: "Choose a supported AI provider.",
-        detail: err.detail,
-        nextStep: "settings",
-      };
-    case "invalid_dictionary_word":
-      return {
-        headline: "Enter a single word containing letters.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "invalid_lint_rule":
-      return {
-        headline: "Couldn't update that grammar rule.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "invalid_action":
-      return {
-        headline: "Couldn't run that action.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "hotkey_invalid":
-      return {
-        headline: MESSAGES.settings.hotkeyInvalid,
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "hotkey_conflict":
-      return {
-        headline: MESSAGES.settings.hotkeyConflict(err.detail ?? "That shortcut"),
-        detail: null,
-        nextStep: "none",
-      };
-    case "secret_store_error":
-      return {
-        headline: "Windows Credential Manager returned an error.",
-        detail: err.detail,
-        nextStep: "settings",
-      };
-    case "settings_save_failed":
-      return {
-        headline: "Couldn't save settings.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "autostart_error":
-      return {
-        headline: "Couldn't update the Windows startup setting.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "history_error":
-      return {
-        headline: "Couldn't update local history.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "usage_error":
-      return {
-        headline: "Couldn't update local usage statistics.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "updater_error":
-      return {
-        headline: "Couldn't complete the update check or install.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    case "opener_error":
-      return {
-        headline: "Couldn't open that link or folder.",
-        detail: err.detail,
-        nextStep: "none",
-      };
-    case "lint_failed":
-      return {
-        headline: "Grammar check couldn't complete.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
-    default:
-      return {
-        headline: "Something went wrong.",
-        detail: err.detail,
-        nextStep: "retry",
-      };
+  const copy = Object.prototype.hasOwnProperty.call(API_ERROR_COPY, err.code)
+    ? API_ERROR_COPY[err.code]
+    : undefined;
+  if (!copy) {
+    return { headline: "Something went wrong.", detail: err.detail, nextStep: "retry" };
   }
+  return {
+    headline: typeof copy.headline === "function" ? copy.headline(err) : copy.headline,
+    detail: copy.noDetail ? null : err.detail,
+    nextStep: copy.nextStep,
+  };
 }

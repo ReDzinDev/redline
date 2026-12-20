@@ -13,6 +13,7 @@ use crate::app_info::{
 };
 use crate::commands::{require_known_window, track_key_health};
 use crate::dto::{ActionRequestDto, ApiErrorDto, LintResponseDto, RewriteStreamEvent};
+use crate::sync::MutexExt;
 use crate::{secrets, settings};
 
 #[tauri::command]
@@ -35,8 +36,7 @@ pub async fn lint_text(
 
     state
         .latest_lint_req
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_ok()
         .insert(window_id.clone(), request_id);
 
     let lint_app = app.clone();
@@ -44,8 +44,7 @@ pub async fn lint_text(
         let app_state = lint_app.state::<AppState>();
         let latest = app_state
             .latest_lint_req
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_ok()
             .get(&window_id)
             .copied()
             .unwrap_or(0);
@@ -98,10 +97,7 @@ pub async fn rewrite_text(
     crate::cancel_inflight(&state, &window_id);
 
     let (provider, model_id, reasoning, deny_data_collection, require_zdr, local_base_url) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = state.settings.lock_ok();
         if let Action::Custom(ref instruction) = parsed_action {
             guard.push_recent_custom_instruction(instruction);
             if let Err(err) = settings::save_to_path(&state.settings_path, &guard) {
@@ -164,10 +160,7 @@ pub async fn rewrite_text(
 
     // Hold `inflight_rewrites` across spawn + insert so immediate cancellation or instant
     // task completion can never race with handle registration.
-    let mut inflight_guard = state
-        .inflight_rewrites
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut inflight_guard = state.inflight_rewrites.lock_ok();
     if let Some((_, prev)) = inflight_guard.remove(&window_id) {
         prev.abort();
     }
@@ -307,10 +300,7 @@ pub async fn rewrite_text(
 
         // Remove our handle only if it is still the active request_id for this window.
         let app_state = app_for_cleanup.state::<AppState>();
-        let mut inflight = app_state
-            .inflight_rewrites
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inflight = app_state.inflight_rewrites.lock_ok();
         if inflight
             .get(&stream_key)
             .is_some_and(|(active_id, _)| *active_id == request_id)

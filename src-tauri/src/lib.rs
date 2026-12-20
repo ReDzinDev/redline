@@ -10,6 +10,7 @@ mod popup_state;
 mod secrets;
 mod settings;
 mod storage;
+mod sync;
 mod tray;
 mod usage;
 mod windows_mgr;
@@ -35,6 +36,7 @@ use crate::history::HistoryStore;
 use crate::platform::focus::TargetWindow;
 use crate::popup_state::{BlurAction, PopupLifecycle};
 use crate::settings::Settings;
+use crate::sync::MutexExt;
 use crate::usage::UsageStore;
 
 /// Holds the active inline capture target for the currently open popup session,
@@ -76,17 +78,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn has_active_capture(&self) -> bool {
-        self.active_capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+        self.active_capture.lock_ok().is_some()
     }
 
     pub fn blur_action_now(&self) -> BlurAction {
         let has_capture = self.has_active_capture();
         self.popup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_ok()
             .blur_action(has_capture, Instant::now())
     }
 }
@@ -106,12 +104,7 @@ pub fn validate_hotkey_shortcut(raw: &str) -> Result<Shortcut, &'static str> {
 }
 
 pub fn cancel_inflight(state: &AppState, window_id: &str) {
-    if let Some((_, handle)) = state
-        .inflight_rewrites
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(window_id)
-    {
+    if let Some((_, handle)) = state.inflight_rewrites.lock_ok().remove(window_id) {
         handle.abort();
     }
 }
@@ -119,8 +112,7 @@ pub fn cancel_inflight(state: &AppState, window_id: &str) {
 pub fn cancel_all_inflight(state: &AppState) {
     let handles: Vec<_> = state
         .inflight_rewrites
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_ok()
         .drain()
         .map(|(_, (_, handle))| handle)
         .collect();
@@ -171,10 +163,7 @@ fn on_hotkey_pressed(app: &AppHandle) {
     }
 
     let (is_minimized_state, is_visible_state, is_capturing_state) = {
-        let popup = state
-            .popup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let popup = state.popup.lock_ok();
         (
             popup.is_minimized(),
             popup.is_visible(),
@@ -197,15 +186,8 @@ fn on_hotkey_pressed(app: &AppHandle) {
         }
         cancel_inflight(&state, WINDOW_POPUP);
         windows_mgr::hide_popup(app);
-        *state
-            .pending_too_long_draft
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let active = state
-            .active_capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        *state.pending_too_long_draft.lock_ok() = None;
+        let active = state.active_capture.lock_ok().take();
         if let Some(capture) = active {
             let focus_app = app.clone();
             let target = capture.target;
@@ -234,14 +216,8 @@ fn on_hotkey_pressed(app: &AppHandle) {
     }
 
     // Clear any stale capture before starting a new session.
-    *state
-        .active_capture
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    *state
-        .pending_too_long_draft
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state.active_capture.lock_ok() = None;
+    *state.pending_too_long_draft.lock_ok() = None;
 
     let session_id = state.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
     let source_app = sanitize_log_value(&target.process_name, 128);
@@ -279,11 +255,7 @@ fn on_hotkey_pressed(app: &AppHandle) {
         .await;
 
         let state = app_handle.state::<AppState>();
-        let still_visible = state
-            .popup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_visible();
+        let still_visible = state.popup.lock_ok().is_visible();
         if !still_visible || state.session_counter.load(Ordering::SeqCst) != session_id {
             return;
         }
@@ -293,10 +265,7 @@ fn on_hotkey_pressed(app: &AppHandle) {
                 let (normalized_text, original_line_ending) =
                     normalize_line_endings(&captured.text);
                 let (recent_custom_instructions, auto_run_action) = {
-                    let guard = state
-                        .settings
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let guard = state.settings.lock_ok();
                     (
                         guard.recent_custom_instructions.clone(),
                         guard.auto_run_action.clone(),

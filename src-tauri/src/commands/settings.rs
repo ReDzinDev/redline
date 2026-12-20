@@ -19,6 +19,7 @@ use crate::commands::{
 use crate::dto::{ApiErrorDto, AppStatusDto, KeyTestResultDto, ModelOptionDto, SettingsDto};
 use crate::secrets;
 use crate::settings::{self as settings_store, normalize_theme};
+use crate::sync::MutexExt;
 
 /// Transactionally applies `mutate` to a clone of the in-memory settings and persists it before
 /// committing the clone. If persistence fails (or `mutate` returns an error), the live settings
@@ -29,9 +30,7 @@ fn update_settings<T>(
     path: &std::path::Path,
     mutate: impl FnOnce(&mut settings_store::Settings) -> Result<(T, bool), ApiErrorDto>,
 ) -> Result<(T, SettingsDto), ApiErrorDto> {
-    let mut guard = settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = settings.lock_ok();
     let mut draft = guard.clone();
     let (value, changed) = mutate(&mut draft)?;
     if changed {
@@ -50,10 +49,7 @@ pub fn get_app_status(
 ) -> Result<AppStatusDto, ApiErrorDto> {
     require_known_window(&window)?;
     let (active_provider, hotkey, welcome_completed) = {
-        let guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = state.settings.lock_ok();
         (
             guard.active_provider(),
             guard.hotkey.clone(),
@@ -69,17 +65,9 @@ pub fn get_app_status(
             .copied()
             .unwrap_or(false)
     };
-    let hotkey_conflict = state
-        .hotkey_conflict
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let hotkey_conflict = state.hotkey_conflict.lock_ok().clone();
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
-    let history_recovered = state
-        .history
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .recovered_from_corrupt;
+    let history_recovered = state.history.lock_ok().recovered_from_corrupt;
 
     Ok(AppStatusDto {
         has_api_key,
@@ -102,10 +90,7 @@ pub fn get_settings(
     state: State<'_, AppState>,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_known_window(&window)?;
-    let guard = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = state.settings.lock_ok();
     Ok(SettingsDto::from(&*guard))
 }
 
@@ -213,10 +198,7 @@ pub async fn test_api_key(
 ) -> Result<KeyTestResultDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
     let (target_provider, saved_local_url) = {
-        let guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = state.settings.lock_ok();
         let p = provider
             .as_deref()
             .map(ProviderKind::parse)
@@ -279,10 +261,7 @@ pub async fn list_local_models(
     let url_to_use = match base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) => u.to_string(),
         None => {
-            let guard = state
-                .settings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = state.settings.lock_ok();
             guard.local_base_url(target_provider).to_string()
         }
     };
@@ -428,13 +407,7 @@ pub fn save_dialect(
     dialect: String,
 ) -> Result<SettingsDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let normalized = match dialect.trim().to_ascii_lowercase().as_str() {
-        "british" => "british",
-        "canadian" => "canadian",
-        "australian" => "australian",
-        "indian" => "indian",
-        _ => "american",
-    };
+    let normalized = settings_store::normalize_dialect(&dialect);
 
     let ((), dto) = update_settings(&state.settings, &state.settings_path, |draft| {
         draft.dialect = normalized.to_string();
@@ -540,12 +513,7 @@ pub fn save_hotkey(
     }
     let safe_next = sanitize_log_value(next, 64);
 
-    let previous = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .hotkey
-        .clone();
+    let previous = state.settings.lock_ok().hotkey.clone();
 
     let paused = state.hotkey_paused.load(Ordering::SeqCst);
     if !paused && previous != next {
@@ -565,10 +533,7 @@ pub fn save_hotkey(
 
     match save_result {
         Ok(((), dto)) => {
-            *state
-                .hotkey_conflict
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state.hotkey_conflict.lock_ok() = None;
             log::info!("updated global hotkey to '{safe_next}'");
             Ok(dto)
         }
