@@ -56,6 +56,8 @@ export function MainApp() {
   const [draftRevision, setDraftRevision] = useState(0);
 
   const activeTabRef = useRef<MainTab>("write");
+  // Monotonic version so an older focus refresh cannot overwrite a newer settings save.
+  const settingsRequestRef = useRef(0);
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
@@ -66,6 +68,21 @@ export function MainApp() {
     }
     activeTabRef.current = next;
     setActiveTab(next);
+  }, []);
+
+  // The popup can change settings (+ Dict / Hide rule) and recent custom instructions; refresh
+  // when this window regains focus so open tabs show the persisted values.
+  useEffect(() => {
+    const refreshSettings = () => {
+      const requestId = ++settingsRequestRef.current;
+      getSettings()
+        .then((loaded) => {
+          if (settingsRequestRef.current === requestId) setSettings(loaded);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", refreshSettings);
+    return () => window.removeEventListener("focus", refreshSettings);
   }, []);
 
   const handleEditorTextChange = useCallback((next: string) => {
@@ -199,6 +216,7 @@ export function MainApp() {
             autostartEnabled,
             welcomeCompleted: true,
           });
+          settingsRequestRef.current += 1;
           setSettings({ ...settings, welcomeCompleted: true });
         }}
       />
@@ -281,11 +299,17 @@ export function MainApp() {
             sourceApp={editorSourceApp}
             draftRevision={draftRevision}
             recentCustom={settings.recentCustomInstructions}
+            personalDictionary={settings.personalDictionary}
+            disabledLintRules={settings.disabledLintRules}
             onTextChange={handleEditorTextChange}
-            onRecentCustomChange={(next) =>
-              setSettings((prev) => (prev ? { ...prev, recentCustomInstructions: next } : prev))
-            }
-            onSettingsChange={setSettings}
+            onRecentCustomChange={(next) => {
+              settingsRequestRef.current += 1;
+              setSettings((prev) => (prev ? { ...prev, recentCustomInstructions: next } : prev));
+            }}
+            onSettingsChange={(next) => {
+              settingsRequestRef.current += 1;
+              setSettings(next);
+            }}
             onOpenSettings={() => navigateTab("settings")}
           />
         )}
@@ -311,8 +335,13 @@ export function MainApp() {
             status={status}
             settings={settings}
             models={models}
-            onStatusChange={setStatus}
+            onStatusChange={(update) =>
+              setStatus((prev) =>
+                prev === null ? prev : typeof update === "function" ? update(prev) : update,
+              )
+            }
             onSettingsChange={(next) => {
+              settingsRequestRef.current += 1;
               if (next.provider !== settings.provider) {
                 refreshModelsForProvider(next.provider);
               }

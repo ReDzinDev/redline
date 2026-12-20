@@ -139,4 +139,27 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
       { text: " cat", lint: null },
     ]);
   });
+
+  it("skips stale spans during Fix all without touching text", () => {
+    const result = applyAllFixes("The cat", [makeLint({ flagged: "Teh" })], new Set());
+    expect(result).toEqual({ text: "The cat", appliedCount: 0 });
+  });
+
+  it("drops ignored, stale, and overlapping underline lints", () => {
+    const ignored = makeLint({ id: "ignored", start: 0, end: 3, flagged: "Teh" });
+    const stale = makeLint({ id: "stale", start: 4, end: 7, flagged: "nope" });
+    const first = makeLint({ id: "first", start: 0, end: 3, flagged: "Teh" });
+    const overlap = makeLint({ id: "overlap", start: 1, end: 4, flagged: "eh c" });
+    const tail = makeLint({ id: "tail", start: 12, end: 15, flagged: "cat" });
+    const segments = buildUnderlinedSegments(
+      "Teh cat sat cat",
+      [ignored, stale, first, overlap, tail],
+      new Set(["ignored"]),
+    );
+    expect(segments).toEqual([
+      { text: "Teh", lint: first },
+      { text: " cat sat ", lint: null },
+      { text: "cat", lint: tail },
+    ]);
+  });
 });

@@ -88,7 +88,6 @@ export function getProviderMeta(provider: ProviderKind): ProviderMeta {
 export const MESSAGES = {
   app: {
     name: "Redline",
-    tagline: "Lightweight writing assistant running in your system tray.",
   },
   tabs: {
     write: "Write",
@@ -279,7 +278,6 @@ export const MESSAGES = {
     default: "Couldn't capture the selected text.",
   },
   settings: {
-    heading: "Settings",
     generalSectionTitle: "General",
     themeLabel: "Appearance",
     hotkeyLabel: "Global hotkey",

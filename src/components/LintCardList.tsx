@@ -9,6 +9,10 @@ interface LintCardListProps {
   lints: LintDto[];
   ignoredIds: ReadonlySet<string>;
   canUndo: boolean;
+  /** Render the header even when there are no lints and no undo history (Write tab). */
+  showHeaderWhenEmpty?: boolean;
+  /** False when there is no checkable text (empty or over-limit Write tab), hiding "No grammar issues". */
+  hasCheckableText?: boolean;
   highlightedLintId?: string | null;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -28,6 +32,8 @@ export function LintCardList({
   lints,
   ignoredIds,
   canUndo,
+  showHeaderWhenEmpty = false,
+  hasCheckableText = true,
   highlightedLintId,
   collapsed = false,
   onToggleCollapse,
@@ -54,15 +60,19 @@ export function LintCardList({
     });
   }
 
-  if (loading && lints.length === 0) {
-    return <p className="text-xs text-ink-muted">{MESSAGES.grammar.checking}</p>;
-  }
+  const checking = loading;
 
-  if (!english) {
+  if (!english && !checking) {
     return <p className="text-xs text-ink-muted">{MESSAGES.grammar.englishOnly}</p>;
   }
 
-  if (visible.length === 0 && !canUndo && !checkFailed) {
+  if (
+    !checking &&
+    visible.length === 0 &&
+    !canUndo &&
+    !checkFailed &&
+    !(showHeaderWhenEmpty && hasCheckableText)
+  ) {
     return null;
   }
 
@@ -74,13 +84,17 @@ export function LintCardList({
             role={checkFailed && visible.length === 0 ? "status" : undefined}
             className="text-2xs font-medium text-ink-secondary"
           >
-            {visible.length > 0
-              ? MESSAGES.grammar.issuesCount(visible.length + overflowCount)
-              : checkFailed
-                ? MESSAGES.grammar.checkFailed
-                : MESSAGES.grammar.noIssues}
+            {checking
+              ? MESSAGES.grammar.checking
+              : visible.length > 0
+                ? MESSAGES.grammar.issuesCount(visible.length + overflowCount)
+                : checkFailed
+                  ? MESSAGES.grammar.checkFailed
+                  : hasCheckableText
+                    ? MESSAGES.grammar.noIssues
+                    : ""}
           </span>
-          {onToggleCollapse && visible.length > 0 && (
+          {onToggleCollapse && !checking && visible.length > 0 && (
             <button
               type="button"
               aria-expanded={!collapsed}
@@ -107,7 +121,7 @@ export function LintCardList({
               {MESSAGES.grammar.undo}
             </button>
           )}
-          {fixableCount >= 2 && (
+          {!checking && fixableCount >= 2 && (
             <button
               type="button"
               title={MESSAGES.grammar.fixAllTitle}
@@ -124,7 +138,7 @@ export function LintCardList({
         </div>
       </div>
 
-      {visible.length > 0 && !collapsed && (
+      {!checking && visible.length > 0 && !collapsed && (
         <div ref={listRef} className="max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
           {visible.map((lint, idx) => {
             const isHighlighted = highlightedLintId === lint.id;

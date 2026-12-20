@@ -8,47 +8,8 @@ import type { ThemePreference } from "./theme";
  */
 export type ProviderKind = "openrouter" | "openai" | "anthropic" | "gemini" | "ollama" | "lmstudio";
 
-export type ErrorCode =
-  | "nothing_selected"
-  | "elevated_target"
-  | "selection_too_long"
-  | "clipboard_busy"
-  | "clipboard_changed"
-  | "accept_stale"
-  | "accept_in_progress"
-  | "empty_accept"
-  | "focus_restore_failed"
-  | "hotkey_conflict"
-  | "hotkey_invalid"
-  | "secret_store_error"
-  | "settings_save_failed"
-  | "invalid_model"
-  | "invalid_provider"
-  | "invalid_dictionary_word"
-  | "invalid_lint_rule"
-  | "invalid_action"
-  | "autostart_error"
-  | "opener_error"
-  | "history_error"
-  | "usage_error"
-  | "updater_error"
-  | "ai_no_key"
-  | "ai_bad_request"
-  | "ai_unauthorized"
-  | "ai_key_unverified"
-  | "ai_payment_required"
-  | "ai_forbidden"
-  | "ai_no_provider"
-  | "ai_rate_limited"
-  | "ai_bad_gateway"
-  | "ai_network"
-  | "ai_mid_stream"
-  | "ai_cut_off"
-  | "ai_empty"
-  | "ai_unexpected";
-
 export interface ApiErrorDto {
-  code: ErrorCode | string;
+  code: string;
   detail: string | null;
   retryAfterSecs: number | null;
 }
@@ -251,6 +212,13 @@ export function isApiError(value: unknown): value is ApiErrorDto {
     "code" in value &&
     typeof (value as { code: unknown }).code === "string"
   );
+}
+
+/** Normalizes an unknown rejection into an ApiErrorDto for display in the result panel. */
+export function toApiError(err: unknown): ApiErrorDto {
+  return isApiError(err)
+    ? err
+    : { code: "ai_unexpected", detail: String(err), retryAfterSecs: null };
 }
 
 export function getAppStatus(): Promise<AppStatusDto> {
