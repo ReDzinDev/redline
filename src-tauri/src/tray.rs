@@ -7,6 +7,7 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+use crate::sync::MutexExt;
 use crate::{
     AppState,
     app_info::{
@@ -51,12 +52,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                 let state = app.state::<AppState>();
                 let currently_paused = state.hotkey_paused.load(Ordering::SeqCst);
                 let next_paused = !currently_paused;
-                let hotkey = state
-                    .settings
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .hotkey
-                    .clone();
+                let hotkey = state.settings.lock_ok().hotkey.clone();
                 let safe_hotkey = sanitize_log_value(&hotkey, 64);
 
                 if next_paused {
@@ -70,21 +66,14 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                         Ok(()) => {
                             state.hotkey_paused.store(false, Ordering::SeqCst);
                             let _ = pause_for_handler.set_checked(false);
-                            *state
-                                .hotkey_conflict
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                            *state.hotkey_conflict.lock_ok() = None;
                             let _ = app.emit_to(WINDOW_MAIN, "tray:status-changed", ());
                             log::info!("resumed global hotkey '{safe_hotkey}'");
                         }
                         Err(err) => {
                             log::warn!("failed to resume global hotkey '{safe_hotkey}': {err}");
                             let _ = pause_for_handler.set_checked(true);
-                            *state
-                                .hotkey_conflict
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(hotkey.clone());
+                            *state.hotkey_conflict.lock_ok() = Some(hotkey.clone());
                             let _ = app.emit_to(WINDOW_MAIN, "tray:status-changed", ());
                             let _ = windows_mgr::open_main_on_tab(app, "settings");
                         }

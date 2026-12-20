@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::app_info::{EDITOR_MAX_INPUT_CHARS, sanitize_log_value};
-use crate::storage::write_atomic_json;
+use crate::storage::{JsonFileLoad, corrupt_backup_path, load_json_file, write_atomic_json};
 
 pub const HISTORY_VERSION: u32 = 1;
 pub const MAX_HISTORY_ENTRIES: usize = 20;
@@ -70,78 +70,28 @@ pub fn history_path(data_dir: &Path) -> PathBuf {
     data_dir.join("history.json")
 }
 
-fn corrupt_backup_path(path: &Path) -> PathBuf {
-    path.with_file_name("history.bad.json")
-}
-
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
 impl HistoryStore {
     pub fn load_from_path(path: PathBuf) -> Self {
-        if !path.exists() {
-            let has_backup = corrupt_backup_path(&path).exists();
-            return Self {
-                path,
-                entries: Vec::new(),
-                recovered_from_corrupt: has_backup,
+        let (entries, recovered_from_corrupt) =
+            match load_json_file::<HistoryFile>(&path, MAX_HISTORY_FILE_BYTES, "history") {
+                JsonFileLoad::Loaded {
+                    mut value,
+                    had_backup,
+                } => {
+                    value.entries.truncate(MAX_HISTORY_ENTRIES);
+                    (value.entries, had_backup)
+                }
+                JsonFileLoad::Missing { had_backup } => (Vec::new(), had_backup),
+                JsonFileLoad::Corrupt => (Vec::new(), true),
             };
-        }
-
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.len() > MAX_HISTORY_FILE_BYTES
-        {
-            log::warn!(
-                "history file exceeds size cap ({} bytes); backing up to history.bad.json",
-                meta.len()
-            );
-            backup_corrupt_file(&path);
-            return Self {
-                path,
-                entries: Vec::new(),
-                recovered_from_corrupt: true,
-            };
-        }
-
-        match fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<HistoryFile>(&raw) {
-                Ok(mut parsed) => {
-                    parsed.entries.truncate(MAX_HISTORY_ENTRIES);
-                    let has_backup = corrupt_backup_path(&path).exists();
-                    Self {
-                        path,
-                        entries: parsed.entries,
-                        recovered_from_corrupt: has_backup,
-                    }
-                }
-                Err(err) => {
-                    log::warn!(
-                        "history JSON invalid (kind={:?} line={} col={}); backing up to history.bad.json",
-                        err.classify(),
-                        err.line(),
-                        err.column()
-                    );
-                    backup_corrupt_file(&path);
-                    Self {
-                        path,
-                        entries: Vec::new(),
-                        recovered_from_corrupt: true,
-                    }
-                }
-            },
-            Err(err) => {
-                log::warn!(
-                    "failed reading history file ({}); starting empty",
-                    err.kind()
-                );
-                backup_corrupt_file(&path);
-                Self {
-                    path,
-                    entries: Vec::new(),
-                    recovered_from_corrupt: true,
-                }
-            }
+        Self {
+            path,
+            entries,
+            recovered_from_corrupt,
         }
     }
 
@@ -211,26 +161,10 @@ impl HistoryStore {
     }
 }
 
-fn backup_corrupt_file(path: &Path) {
-    let bad_path = corrupt_backup_path(path);
-    if let Err(err) = fs::rename(path, &bad_path) {
-        log::warn!("could not rename corrupt history file: {}", err.kind());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("redline_history_{label}_{nanos}"));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
+    use crate::storage::test_util::temp_dir;
 
     #[test]
     fn enforces_twenty_entry_cap_and_persists_roundtrip() {

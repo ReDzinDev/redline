@@ -13,6 +13,7 @@ use crate::app_info::{WINDOW_MAIN, WINDOW_POPUP};
 use crate::dto::ApiErrorDto;
 use crate::secrets;
 use crate::settings::{self as settings_store, KeyHealth, Settings};
+use crate::sync::MutexExt;
 
 pub(crate) const MAX_API_KEY_LEN: usize = 512;
 
@@ -63,9 +64,7 @@ pub(crate) fn replace_stored_key<E>(
     get: impl FnOnce() -> Option<String>,
     set: impl FnOnce(&str) -> Result<(), E>,
 ) -> Result<(), E> {
-    let mut guard = settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = settings.lock_ok();
     let previous = get();
     set(key)?;
     if previous.as_deref() != Some(key) {
@@ -81,9 +80,7 @@ pub(crate) fn remove_stored_key<E>(
     settings_path: &Path,
     delete: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
-    let mut guard = settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = settings.lock_ok();
     delete()?;
     reset_key_health(&mut guard, settings_path);
     Ok(())
@@ -126,9 +123,7 @@ pub(crate) fn record_key_health<T>(
     if !counts {
         return result;
     }
-    let mut guard = settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = settings.lock_ok();
     if stored_key().as_deref() != Some(used_key) {
         return result;
     }

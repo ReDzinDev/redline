@@ -11,6 +11,7 @@ use crate::capture::PasteOutcome;
 use crate::commands::{require_known_window, require_window};
 use crate::dto::{AcceptHistoryMetaDto, AcceptResultDto, ApiErrorDto, PendingEditorDraft};
 use crate::history::NewHistoryEntry;
+use crate::sync::MutexExt;
 use crate::windows_mgr;
 
 /// Releases a re-entrancy flag when a command returns (success or error).
@@ -28,9 +29,7 @@ fn claim_capture(
     active: &std::sync::Mutex<Option<ActiveCapture>>,
     session_id: u64,
 ) -> Option<ActiveCapture> {
-    let mut guard = active
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = active.lock_ok();
     match guard.as_ref() {
         Some(c) if c.session_id == session_id => guard.take(),
         _ => None,
@@ -45,9 +44,7 @@ fn stash_editor_draft(
     slot: &std::sync::Mutex<Option<PendingEditorDraft>>,
     draft: &PendingEditorDraft,
 ) {
-    *slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(draft.clone());
+    *slot.lock_ok() = Some(draft.clone());
 }
 
 /// Rejects results that would paste nothing (for example an AI result edited down to blank).
@@ -76,16 +73,9 @@ fn restore_capture_after_failed_accept(
     // the restored capture immediately afterwards. `reshow_popup_for_notice` also refuses to run
     // unless the phase is still Hidden, preventing focus theft from a newer capture session.
     let restored = {
-        let mut active = state
-            .active_capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active = state.active_capture.lock_ok();
         let still_current_session = state.session_counter.load(Ordering::SeqCst) == session_id;
-        let popup_hidden = state
-            .popup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_hidden();
+        let popup_hidden = state.popup.lock_ok().is_hidden();
         if still_current_session && popup_hidden && active.is_none() {
             *active = Some(capture);
             true
@@ -116,11 +106,7 @@ pub fn set_popup_has_progress(
     has_progress: bool,
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
-    state
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .set_has_progress(has_progress);
+    state.popup.lock_ok().set_has_progress(has_progress);
     Ok(())
 }
 
@@ -132,11 +118,7 @@ pub fn minimize_popup(
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
     let has_capture = state.has_active_capture();
-    let can_minimize = state
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .can_minimize_manually(has_capture);
+    let can_minimize = state.popup.lock_ok().can_minimize_manually(has_capture);
     if !can_minimize {
         return Ok(());
     }
@@ -151,10 +133,7 @@ pub fn start_popup_drag(
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
     {
-        let mut popup = state
-            .popup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut popup = state.popup.lock_ok();
         if !popup.can_start_drag() {
             return Ok(());
         }
@@ -189,10 +168,7 @@ pub async fn accept_popup_result(
     validate_accept_text(&text)?;
 
     crate::cancel_inflight(&state, WINDOW_POPUP);
-    *state
-        .pending_too_long_draft
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state.pending_too_long_draft.lock_ok() = None;
 
     // Atomically claim the matching session's ActiveCapture BEFORE awaiting popup hide so a
     // concurrent hotkey press for another window cannot substitute a different target. A missing
@@ -256,33 +232,16 @@ pub async fn accept_popup_result(
 
     // Save history entry if history is enabled (covers both AI rewrites and Harper-only pastes).
     if let Some(meta) = history_meta {
-        let enabled = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .history_enabled;
-        match state
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(
-                enabled,
-                NewHistoryEntry {
-                    action: meta.action,
-                    source_app,
-                    model: meta.model,
-                    cost_usd: meta.cost_usd,
-                    original: meta.original,
-                    result: sanitized_text,
-                },
-            ) {
-            Ok(()) if enabled => {
-                let _ = app.emit_to(WINDOW_MAIN, "history:updated", ());
-            }
-            Ok(()) => {}
-            Err(err) => {
-                log::warn!("failed saving history entry: {err}");
-            }
+        let entry = NewHistoryEntry {
+            action: meta.action,
+            source_app,
+            model: meta.model,
+            cost_usd: meta.cost_usd,
+            original: meta.original,
+            result: sanitized_text,
+        };
+        if let Err(err) = crate::commands::data::record_history(&app, &state, entry) {
+            log::warn!("failed saving history entry: {err}");
         }
     }
 
@@ -300,16 +259,9 @@ pub async fn dismiss_popup(
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
     crate::cancel_inflight(&state, WINDOW_POPUP);
-    *state
-        .pending_too_long_draft
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state.pending_too_long_draft.lock_ok() = None;
 
-    let active = state
-        .active_capture
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let active = state.active_capture.lock_ok().take();
 
     windows_mgr::hide_popup_and_wait(&app).await;
 
@@ -360,16 +312,11 @@ pub async fn open_in_editor(
 
     let source_app = state
         .active_capture
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_ok()
         .take()
         .map(|c| sanitize_log_value(&c.target.process_name, 128));
 
-    let stashed_too_long = state
-        .pending_too_long_draft
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let stashed_too_long = state.pending_too_long_draft.lock_ok().take();
 
     windows_mgr::hide_popup_and_wait(&app).await;
 
@@ -404,14 +351,8 @@ pub async fn open_settings(
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_POPUP)?;
     crate::cancel_inflight(&state, WINDOW_POPUP);
-    *state
-        .active_capture
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    *state
-        .pending_too_long_draft
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state.active_capture.lock_ok() = None;
+    *state.pending_too_long_draft.lock_ok() = None;
     windows_mgr::hide_popup_and_wait(&app).await;
     windows_mgr::open_main_on_tab(&app, "settings")
         .map_err(|err| ApiErrorDto::new("window_error", Some(err.to_string())))?;
@@ -424,11 +365,7 @@ pub fn take_editor_draft(
     state: State<'_, AppState>,
 ) -> Result<Option<PendingEditorDraft>, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    Ok(state
-        .pending_editor_draft
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take())
+    Ok(state.pending_editor_draft.lock_ok().take())
 }
 
 #[tauri::command]
@@ -437,11 +374,7 @@ pub fn take_pending_main_tab(
     state: State<'_, AppState>,
 ) -> Result<Option<String>, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    Ok(state
-        .pending_main_tab
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take())
+    Ok(state.pending_main_tab.lock_ok().take())
 }
 
 #[cfg(test)]

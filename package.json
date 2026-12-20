@@ -13,7 +13,7 @@
     "lint": "oxlint",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
     "check": "pnpm run fmt:check && pnpm run lint && pnpm run typecheck",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.5",

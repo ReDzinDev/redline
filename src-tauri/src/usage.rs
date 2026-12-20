@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{UsagePeriodDto, UsageSummaryDto};
-use crate::storage::write_atomic_json;
+use crate::storage::{JsonFileLoad, corrupt_backup_path, load_json_file, write_atomic_json};
 
 pub const USAGE_VERSION: u32 = 1;
 pub const MAX_USAGE_DAYS: i64 = 90;
@@ -49,10 +49,6 @@ pub struct UsageStore {
 
 pub fn usage_path(data_dir: &Path) -> PathBuf {
     data_dir.join("usage.json")
-}
-
-fn corrupt_backup_path(path: &Path) -> PathBuf {
-    path.with_file_name("usage.bad.json")
 }
 
 fn sanitize_cost(cost: Option<f64>) -> f64 {
@@ -133,72 +129,26 @@ pub fn today_local_days() -> i64 {
 
 impl UsageStore {
     pub fn load_from_path(path: PathBuf) -> Self {
-        if !path.exists() {
-            let has_backup = corrupt_backup_path(&path).exists();
-            return Self {
-                path,
-                days: BTreeMap::new(),
-                recovered_from_corrupt: has_backup,
-            };
-        }
-
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.len() > MAX_USAGE_FILE_BYTES
-        {
-            log::warn!(
-                "usage file exceeds size cap ({} bytes); backing up to usage.bad.json",
-                meta.len()
-            );
-            backup_corrupt_file(&path);
-            return Self {
-                path,
-                days: BTreeMap::new(),
-                recovered_from_corrupt: true,
-            };
-        }
-
-        match fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<UsageFile>(&raw) {
-                Ok(parsed) => {
+        let (days, recovered_from_corrupt) =
+            match load_json_file::<UsageFile>(&path, MAX_USAGE_FILE_BYTES, "usage") {
+                JsonFileLoad::Loaded { value, had_backup } => {
                     let mut days = BTreeMap::new();
-                    for bucket in parsed.days {
+                    for bucket in value.days {
                         if let Some(day) = parse_day(&bucket.date) {
                             let entry = days.entry(day).or_insert((0u64, 0.0f64));
                             entry.0 = entry.0.saturating_add(bucket.requests);
                             entry.1 += sanitize_cost(Some(bucket.cost_usd));
                         }
                     }
-                    let has_backup = corrupt_backup_path(&path).exists();
-                    Self {
-                        path,
-                        days,
-                        recovered_from_corrupt: has_backup,
-                    }
+                    (days, had_backup)
                 }
-                Err(err) => {
-                    log::warn!(
-                        "usage JSON invalid (kind={:?} line={} col={}); backing up to usage.bad.json",
-                        err.classify(),
-                        err.line(),
-                        err.column()
-                    );
-                    backup_corrupt_file(&path);
-                    Self {
-                        path,
-                        days: BTreeMap::new(),
-                        recovered_from_corrupt: true,
-                    }
-                }
-            },
-            Err(err) => {
-                log::warn!("failed reading usage file ({}); starting fresh", err.kind());
-                backup_corrupt_file(&path);
-                Self {
-                    path,
-                    days: BTreeMap::new(),
-                    recovered_from_corrupt: true,
-                }
-            }
+                JsonFileLoad::Missing { had_backup } => (BTreeMap::new(), had_backup),
+                JsonFileLoad::Corrupt => (BTreeMap::new(), true),
+            };
+        Self {
+            path,
+            days,
+            recovered_from_corrupt,
         }
     }
 
@@ -303,27 +253,10 @@ impl UsageStore {
     }
 }
 
-fn backup_corrupt_file(path: &Path) {
-    let bad_path = corrupt_backup_path(path);
-    if let Err(err) = fs::rename(path, &bad_path) {
-        log::warn!("could not rename corrupt usage file: {}", err.kind());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("redline_usage_{label}_{nanos}"));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
+    use crate::storage::test_util::temp_dir;
 
     #[test]
     fn civil_date_roundtrip_and_validation() {

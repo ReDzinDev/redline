@@ -18,6 +18,7 @@ use crate::dto::{
 };
 use crate::history::{HistoryEntry, NewHistoryEntry};
 use crate::secrets;
+use crate::sync::MutexExt;
 
 #[tauri::command]
 pub fn get_history(
@@ -25,11 +26,7 @@ pub fn get_history(
     state: State<'_, AppState>,
 ) -> Result<Vec<HistoryEntry>, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    Ok(state
-        .history
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entries())
+    Ok(state.history.lock_ok().entries())
 }
 
 #[tauri::command]
@@ -40,10 +37,24 @@ pub fn clear_history(
     require_window(&window, WINDOW_MAIN)?;
     state
         .history
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_ok()
         .clear()
         .map_err(|err| ApiErrorDto::new("history_error", Some(err.to_string())))
+}
+
+/// Records a history entry when history is enabled, emitting `history:updated` on success.
+/// Returns whether history is enabled (and the entry was written).
+pub(crate) fn record_history(
+    app: &AppHandle,
+    state: &AppState,
+    entry: NewHistoryEntry,
+) -> std::io::Result<bool> {
+    let enabled = state.settings.lock_ok().history_enabled;
+    state.history.lock_ok().record(enabled, entry)?;
+    if enabled {
+        let _ = app.emit_to(WINDOW_MAIN, "history:updated", ());
+    }
+    Ok(enabled)
 }
 
 #[tauri::command]
@@ -54,21 +65,9 @@ pub fn record_history_entry(
     entry: NewHistoryEntry,
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let enabled = state
-        .settings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .history_enabled;
-    state
-        .history
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .record(enabled, entry)
-        .map_err(|err| ApiErrorDto::new("history_error", Some(err.to_string())))?;
-    if enabled {
-        let _ = app.emit_to(WINDOW_MAIN, "history:updated", ());
-    }
-    Ok(())
+    record_history(&app, &state, entry)
+        .map(|_| ())
+        .map_err(|err| ApiErrorDto::new("history_error", Some(err.to_string())))
 }
 
 #[tauri::command]
@@ -77,11 +76,7 @@ pub fn get_usage_summary(
     state: State<'_, AppState>,
 ) -> Result<UsageSummaryDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    Ok(state
-        .usage
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .summary())
+    Ok(state.usage.lock_ok().summary())
 }
 
 #[tauri::command]
@@ -90,10 +85,7 @@ pub fn reset_usage(
     state: State<'_, AppState>,
 ) -> Result<UsageSummaryDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let mut guard = state
-        .usage
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = state.usage.lock_ok();
     guard
         .reset()
         .map_err(|err| ApiErrorDto::new("usage_error", Some(err.to_string())))?;
@@ -118,10 +110,7 @@ pub fn get_diagnostics_summary(
         disabled_rule_count,
         history_enabled,
     ) = {
-        let guard = state
-            .settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = state.settings.lock_ok();
         (
             guard.active_provider(),
             sanitize_log_value(guard.active_model_id(), 128),
@@ -134,17 +123,9 @@ pub fn get_diagnostics_summary(
         )
     };
     let has_api_key = secrets::has_api_key_for(active_provider).unwrap_or(false);
-    let hotkey_conflict = state
-        .hotkey_conflict
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let hotkey_conflict = state.hotkey_conflict.lock_ok().clone();
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
-    let history_recovered = state
-        .history
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .recovered_from_corrupt;
+    let history_recovered = state.history.lock_ok().recovered_from_corrupt;
 
     Ok(DiagnosticsSummaryDto {
         app_version: app.package_info().version.to_string(),
@@ -205,17 +186,11 @@ pub async fn check_for_update(
                 "update available: version={}",
                 sanitize_log_value(&found.version, 64)
             );
-            *state
-                .pending_update
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found);
+            *state.pending_update.lock_ok() = Some(found);
             Ok(dto)
         }
         None => {
-            *state
-                .pending_update
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *state.pending_update.lock_ok() = None;
             log::info!("no update available (current={current_version})");
             Ok(UpdateCheckDto {
                 available: false,
@@ -236,11 +211,7 @@ pub async fn install_update(
     on_progress: Channel<UpdateDownloadEvent>,
 ) -> Result<(), ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let pending = state
-        .pending_update
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let pending = state.pending_update.lock_ok().take();
 
     let update = match pending {
         Some(u) => u,
