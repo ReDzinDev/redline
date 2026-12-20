@@ -201,8 +201,22 @@ pub async fn rewrite_text(
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
+        let record_usage = |cost_usd: Option<f64>| {
+            if let Err(err) = app_for_cleanup
+                .state::<AppState>()
+                .usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(cost_usd)
+            {
+                log::warn!("failed recording local usage entry: {err}");
+            }
+        };
+
         match result {
             Ok(completion) => {
+                // Record before postprocessing: an empty or whitespace-only reply was still billed.
+                record_usage(completion.cost_usd);
                 let cleaned_lf = postprocess_reply_lf(&completion.text, &built);
                 let safe_model_used = sanitize_log_value(&completion.model_used, 128);
                 if cleaned_lf.trim().is_empty() {
@@ -219,15 +233,6 @@ pub async fn rewrite_text(
                     });
                 } else {
                     let unchanged = cleaned_lf == built.normalized_input;
-                    if let Err(err) = app_for_cleanup
-                        .state::<AppState>()
-                        .usage
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .record(completion.cost_usd)
-                    {
-                        log::warn!("failed recording local usage entry: {err}");
-                    }
                     log::info!(
                         "rewrite complete: window={} provider={} model={} finish={} cost_usd={:?} reasoning_tokens={:?} out_chars={} elapsed_ms={} unchanged={}",
                         stream_key,
@@ -250,7 +255,8 @@ pub async fn rewrite_text(
                     });
                 }
             }
-            Err(AiError::CutOff) => {
+            Err(AiError::CutOff { cost_usd }) => {
+                record_usage(cost_usd);
                 log::warn!(
                     "rewrite cut off: window={} provider={} model={} partial_chars={} elapsed_ms={}",
                     stream_key,

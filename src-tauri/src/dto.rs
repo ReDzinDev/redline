@@ -84,7 +84,7 @@ pub struct ModelOptionDto {
     pub reasoning: ReasoningMode,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyTestResultDto {
     pub label: Option<String>,
@@ -344,4 +344,81 @@ pub struct LintResponseDto {
     pub request_id: u64,
     pub english: bool,
     pub lints: Vec<LintDto>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(kind: &str, tone: Option<&str>, custom: Option<&str>) -> ActionRequestDto {
+        ActionRequestDto {
+            kind: kind.to_string(),
+            tone: tone.map(ToOwned::to_owned),
+            custom_instruction: custom.map(ToOwned::to_owned),
+        }
+    }
+
+    #[test]
+    fn action_request_maps_kinds_tones_and_custom_instruction_limits() {
+        let cases = [
+            ("improve", Action::Improve),
+            ("fix_grammar", Action::FixGrammar),
+            ("shorten", Action::Shorten),
+            ("make_clearer", Action::MakeClearer),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(
+                request(kind, None, None).into_action().expect(kind),
+                expected
+            );
+        }
+        for (tone, expected) in [
+            ("professional", Tone::Professional),
+            ("friendly", Tone::Friendly),
+            ("casual", Tone::Casual),
+            ("confident", Tone::Confident),
+        ] {
+            assert_eq!(
+                request("change_tone", Some(tone), None)
+                    .into_action()
+                    .expect(tone),
+                Action::ChangeTone(expected)
+            );
+        }
+        assert_eq!(
+            request("change_tone", Some("sarcastic"), None)
+                .into_action()
+                .expect_err("unknown tone")
+                .code,
+            "invalid_action"
+        );
+        assert_eq!(
+            request("custom", None, Some("  Translate to French  "))
+                .into_action()
+                .expect("custom"),
+            Action::Custom("Translate to French".to_string())
+        );
+        assert_eq!(
+            request("custom", None, Some("   "))
+                .into_action()
+                .expect_err("blank custom instruction")
+                .code,
+            "invalid_action"
+        );
+        let too_long = "a".repeat(CUSTOM_INSTRUCTION_MAX_CHARS + 1);
+        assert_eq!(
+            request("custom", None, Some(&too_long))
+                .into_action()
+                .expect_err("overlong custom instruction")
+                .code,
+            "invalid_action"
+        );
+        assert_eq!(
+            request("unknown", None, None)
+                .into_action()
+                .expect_err("unknown kind")
+                .code,
+            "invalid_action"
+        );
+    }
 }

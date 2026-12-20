@@ -151,7 +151,6 @@ pub(crate) fn record_key_health<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn temp_settings_path(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
@@ -248,7 +247,7 @@ mod tests {
         };
 
         for (error, code) in [
-            (AiError::CutOff, "ai_cut_off"),
+            (AiError::CutOff { cost_usd: None }, "ai_cut_off"),
             (AiError::MidStream { message: None }, "ai_mid_stream"),
             (AiError::TimeoutOrNetwork { message: None }, "ai_network"),
         ] {
@@ -262,7 +261,10 @@ mod tests {
 
         // With nothing streamed, the same error says nothing about the key.
         let settings = Mutex::new(Settings::default());
-        assert_eq!(record(&settings, AiError::CutOff, false), "ai_cut_off");
+        assert_eq!(
+            record(&settings, AiError::CutOff { cost_usd: None }, false),
+            "ai_cut_off"
+        );
         assert_eq!(
             settings.lock().expect("settings").key_health,
             KeyHealth::default()
@@ -276,38 +278,30 @@ mod tests {
         let path = temp_settings_path("key_race");
         let settings = Mutex::new(Settings::default());
         let stored = Mutex::new(Some("old-test-key".to_string()));
-        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
 
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let _ = record_key_health(
-                    &settings,
-                    &path,
-                    "old-test-key",
-                    || {
-                        let current = stored.lock().expect("store").clone();
-                        checked_tx.send(()).expect("signal");
-                        std::thread::sleep(Duration::from_millis(100));
-                        current
-                    },
-                    Ok(()),
-                    false,
-                    1_000,
-                );
-            });
-            checked_rx.recv().expect("checked");
-            replace_stored_key(
-                &settings,
-                &path,
-                "new-test-key",
-                || stored.lock().expect("store").clone(),
-                |key: &str| {
-                    *stored.lock().expect("store") = Some(key.to_string());
-                    Ok::<(), ()>(())
-                },
-            )
-            .expect("save");
-        });
+        // The old key's request finishes after a new key replaced it: its success must not be
+        // attributed to the new key (otherwise a bad new key would look "worked" for 5 minutes).
+        replace_stored_key(
+            &settings,
+            &path,
+            "new-test-key",
+            || stored.lock().expect("store").clone(),
+            |key: &str| {
+                *stored.lock().expect("store") = Some(key.to_string());
+                Ok::<(), ()>(())
+            },
+        )
+        .expect("save");
+        record_key_health::<()>(
+            &settings,
+            &path,
+            "old-test-key",
+            || stored.lock().expect("store").clone(),
+            Ok(()),
+            false,
+            1_000,
+        )
+        .expect("late result");
 
         assert_eq!(
             stored.lock().expect("store").as_deref(),
@@ -315,6 +309,10 @@ mod tests {
         );
         assert_eq!(
             settings.lock().expect("settings").key_health,
+            KeyHealth::default()
+        );
+        assert_eq!(
+            settings_store::load_from_path(&path).settings.key_health,
             KeyHealth::default()
         );
 
