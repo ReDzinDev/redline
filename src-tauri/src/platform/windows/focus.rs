@@ -12,8 +12,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-    IsWindow, SetForegroundWindow,
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
 };
 use windows::core::PWSTR;
 
@@ -122,7 +121,6 @@ pub fn restore_focus(hwnd_raw: isize, expected_pid: u32) -> bool {
             return true;
         }
 
-        let _ = AllowSetForegroundWindow(target_pid);
         let _ = SetForegroundWindow(hwnd);
         if is_foreground_target(hwnd_raw, expected_pid) {
             return true;

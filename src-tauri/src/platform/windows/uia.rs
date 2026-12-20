@@ -8,7 +8,9 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::Interface;
 
 const MAX_UIA_RANGES: i32 = 64;
-const UIA_TIMEOUT_MS: u32 = 1500;
+/// Per-call COM timeout. Kept well inside the 3 s `WORKER_JOB_TIMEOUT` so several slow UIA calls
+/// still leave time to fall back to clipboard capture instead of timing out the whole job.
+const UIA_TIMEOUT_MS: u32 = 600;
 
 /// Multi-range UIA selections above this cap are rejected (falling back to clipboard capture)
 /// rather than concatenating a truncated prefix over the user's full selection.
@@ -76,13 +78,22 @@ impl UiaReader {
     /// characters so an untrusted provider cannot trigger unbounded cross-process allocations.
     /// Deliberately never walks the UIA tree (walking Chromium/Electron trees can push them
     /// into a heavier accessibility mode).
-    pub fn read_focused_selection(&self, max_chars: usize) -> Option<String> {
+    pub fn read_focused_selection(&self, max_chars: usize, target_pid: u32) -> Option<String> {
         let uia = self.automation.as_ref()?;
         let unit_budget = selection_unit_budget(max_chars);
 
         // SAFETY: Standard UIA COM calls on the focused element only.
         unsafe {
             let element = uia.GetFocusedElement().ok()?;
+
+            // Focus can move during the UIA round-trip; only read a selection belonging to the
+            // target process we captured. On mismatch fall back to the clipboard path, which
+            // re-verifies foreground focus before copying.
+            let element_pid = u32::try_from(element.CurrentProcessId().ok()?).ok()?;
+            if element_pid != target_pid {
+                log::debug!("UIA focused element process changed; falling back to clipboard");
+                return None;
+            }
 
             // Try TextPattern2 first, then fall back to TextPattern.
             let ranges = element
@@ -124,6 +135,10 @@ impl UiaReader {
                     return None;
                 };
                 let units = bstr.len();
+                // Keep non-contiguous ranges separate instead of gluing words together.
+                if !collected.is_empty() && units > 0 {
+                    collected.push('\n');
+                }
                 collected_units = collected_units.saturating_add(units);
                 collected.push_str(&bstr.to_string());
             }

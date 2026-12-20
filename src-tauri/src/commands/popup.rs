@@ -22,6 +22,15 @@ impl Drop for FlagGuard<'_> {
     }
 }
 
+/// Claims a re-entrancy flag, returning a guard that releases it on drop; None if already held.
+fn try_enter(flag: &AtomicBool) -> Option<FlagGuard<'_>> {
+    if flag.swap(true, Ordering::SeqCst) {
+        None
+    } else {
+        Some(FlagGuard(flag))
+    }
+}
+
 /// Atomically claims the active capture only when it belongs to `session_id`; a stale/double
 /// accept leaves another session's capture untouched and gets `None`.
 fn claim_capture(
@@ -178,13 +187,12 @@ pub async fn accept_popup_result(
 
     // Re-entrancy guard: a double Enter/click while the first accept is still running must not
     // hide/paste/copy twice or record duplicate history.
-    if state.popup_accepting.swap(true, Ordering::SeqCst) {
+    let Some(_accept_guard) = try_enter(&state.popup_accepting) else {
         return Err(ApiErrorDto::new(
             "accept_in_progress",
             Some("A paste is already in progress.".to_string()),
         ));
-    }
-    let _accept_guard = FlagGuard(&state.popup_accepting);
+    };
 
     validate_accept_text(&text)?;
 
@@ -351,10 +359,9 @@ pub async fn open_in_editor(
     require_window(&window, WINDOW_POPUP)?;
     // Ignore overlapping invocations (Ctrl+E key-repeat, double-click): the second call must not
     // observe an already-consumed active capture and overwrite the stash with source_app: None.
-    if state.open_editor_in_progress.swap(true, Ordering::SeqCst) {
+    let Some(_open_editor_guard) = try_enter(&state.open_editor_in_progress) else {
         return Ok(());
-    }
-    let _open_editor_guard = FlagGuard(&state.open_editor_in_progress);
+    };
 
     crate::cancel_inflight(&state, WINDOW_POPUP);
 
@@ -526,17 +533,12 @@ mod tests {
     #[test]
     fn reentrancy_guard_blocks_second_caller_and_releases_on_drop() {
         let flag = AtomicBool::new(false);
-        assert!(!flag.swap(true, Ordering::SeqCst), "first caller enters");
-        {
-            let _guard = FlagGuard(&flag);
-            assert!(
-                flag.swap(true, Ordering::SeqCst),
-                "second caller must be blocked while the first runs"
-            );
-        }
-        assert!(
-            !flag.load(Ordering::SeqCst),
-            "guard releases when caller returns"
-        );
+        let guard = try_enter(&flag).expect("first caller enters");
+        assert!(try_enter(&flag).is_none(), "second caller must be blocked");
+        drop(guard);
+        let guard = try_enter(&flag).expect("guard releases on drop");
+        assert!(flag.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

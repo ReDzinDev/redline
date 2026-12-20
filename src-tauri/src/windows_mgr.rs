@@ -178,16 +178,7 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .on_os_restored(Instant::now());
             if let Some(pending_expand) = restored {
-                let focus_app = app_handle.clone();
-                let _ = app_handle.run_on_main_thread(move || {
-                    if let Some(win) = focus_app.get_webview_window(WINDOW_POPUP) {
-                        set_popup_webview_state(&win, true);
-                        focus_popup_webview(&win);
-                    }
-                    if let Some(expanded) = pending_expand {
-                        let _ = resize_popup(&focus_app, expanded);
-                    }
-                });
+                apply_restored_popup(&app_handle, pending_expand);
             }
         }
         WindowEvent::Resized(size) => {
@@ -207,16 +198,7 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .on_os_restored(Instant::now());
                 if let Some(pending_expand) = restored {
-                    let restore_app = app_handle.clone();
-                    let _ = app_handle.run_on_main_thread(move || {
-                        if let Some(win) = restore_app.get_webview_window(WINDOW_POPUP) {
-                            set_popup_webview_state(&win, true);
-                            focus_popup_webview(&win);
-                        }
-                        if let Some(expanded) = pending_expand {
-                            let _ = resize_popup(&restore_app, expanded);
-                        }
-                    });
+                    apply_restored_popup(&app_handle, pending_expand);
                 }
             }
         }
@@ -224,6 +206,21 @@ pub fn precreate_popup(app: &AppHandle) -> tauri::Result<()> {
     });
 
     Ok(())
+}
+
+/// Finishes an OS-level popup restore (focus/resized out of minimized) on the UI thread, switching
+/// WebView2 back to visible/normal memory and replaying any expand request queued while iconic.
+fn apply_restored_popup(app: &AppHandle, pending_expand: Option<bool>) {
+    let restore_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = restore_app.get_webview_window(WINDOW_POPUP) {
+            set_popup_webview_state(&win, true);
+            focus_popup_webview(&win);
+        }
+        if let Some(expanded) = pending_expand {
+            let _ = resize_popup(&restore_app, expanded);
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -474,17 +471,11 @@ pub fn show_popup_for_capture(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Activates the popup after capture completes on the UI thread, syncing `tao`'s visibility
-/// flag (`window.show()`) and moving keyboard focus directly into WebView2.
-pub fn activate_popup_after_capture(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    state
-        .popup
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .activate_after_capture(Instant::now());
-
-    let show_in_taskbar = state.has_active_capture();
+/// Shows and focuses the popup on the UI thread, syncing `tao`'s visibility flag
+/// (`window.show()`), showing a taskbar button only while an active capture exists, and moving
+/// keyboard focus directly into WebView2. Callers must transition the lifecycle phase first.
+pub fn show_popup_and_focus(app: &AppHandle) {
+    let show_in_taskbar = app.state::<AppState>().has_active_capture();
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
@@ -505,8 +496,8 @@ pub fn activate_popup_after_capture(app: &AppHandle) {
 
 /// Re-shows the popup on the UI thread with proper state tracking to display a fallback notice.
 pub fn reshow_popup_for_notice(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let shown = state
+    let shown = app
+        .state::<AppState>()
         .popup
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -515,22 +506,7 @@ pub fn reshow_popup_for_notice(app: &AppHandle) {
         // A newer session already took over the popup; never steal focus from it.
         return;
     }
-
-    let show_in_taskbar = state.has_active_capture();
-    let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(window) = app_handle.get_webview_window(WINDOW_POPUP) {
-            set_popup_webview_state(&window, true);
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_skip_taskbar(!show_in_taskbar);
-            let _ = window.set_focus();
-            if let Ok(hwnd) = window.hwnd() {
-                placement::force_activate_window(hwnd.0 as isize);
-            }
-            focus_popup_webview(&window);
-        }
-    });
+    show_popup_and_focus(app);
 }
 
 /// Switches popup between compact (500x320) and expanded (500x560) clamped to its current monitor,

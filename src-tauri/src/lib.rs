@@ -313,16 +313,36 @@ fn on_hotkey_pressed(app: &AppHandle) {
                     started.elapsed().as_millis()
                 );
 
-                *state
-                    .active_capture
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveCapture {
-                    session_id,
-                    target: captured.target,
-                    original_line_ending,
-                });
+                // Store the capture atomically with the Capturing -> Visible transition so a
+                // hotkey hide or a newer session racing this task cannot leave the popup shown
+                // with a Hidden phase or overwrite the newer session's capture.
+                let activated = {
+                    let mut active = state
+                        .active_capture
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut popup = state
+                        .popup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.session_counter.load(Ordering::SeqCst) == session_id
+                        && popup.is_capturing()
+                    {
+                        *active = Some(ActiveCapture {
+                            session_id,
+                            target: captured.target,
+                            original_line_ending,
+                        });
+                        popup.activate_after_capture(Instant::now())
+                    } else {
+                        false
+                    }
+                };
+                if !activated {
+                    return;
+                }
 
-                windows_mgr::activate_popup_after_capture(&app_handle);
+                windows_mgr::show_popup_and_focus(&app_handle);
 
                 let _ = app_handle.emit_to(
                     WINDOW_POPUP,
@@ -366,7 +386,18 @@ fn on_hotkey_pressed(app: &AppHandle) {
                         });
                 }
 
-                windows_mgr::activate_popup_after_capture(&app_handle);
+                let activated = {
+                    let mut popup = state
+                        .popup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.session_counter.load(Ordering::SeqCst) == session_id
+                        && popup.activate_after_capture(Instant::now())
+                };
+                if !activated {
+                    return;
+                }
+                windows_mgr::show_popup_and_focus(&app_handle);
 
                 let _ = app_handle.emit_to(
                     WINDOW_POPUP,
