@@ -296,8 +296,9 @@ pub async fn install_update(
 
     // Allow the app to exit cleanly when the Windows NSIS installer takes over.
     crate::cancel_all_inflight(&state);
-    // Cancel any in-flight capture/paste and let the worker restore the clipboard before exit.
-    state.worker.shutdown();
+    // Cancel any in-flight capture/paste and wait for it to restore the clipboard, but keep the
+    // worker thread alive so a failed installer launch leaves the app usable.
+    state.worker.cancel_active_and_wait();
     state.quitting.store(true, Ordering::SeqCst);
 
     if let Err(err) = update.install(bytes) {

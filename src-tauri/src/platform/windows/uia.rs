@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
@@ -8,9 +10,10 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::Interface;
 
 const MAX_UIA_RANGES: i32 = 64;
-/// Per-call COM timeout. Kept well inside the 3 s `WORKER_JOB_TIMEOUT` so several slow UIA calls
-/// still leave time to fall back to clipboard capture instead of timing out the whole job.
+/// Per-call COM timeout. A slow provider can still burn several calls, so `read_focused_selection`
+/// also enforces an overall budget and returns `None` (clipboard fallback) once it is exceeded.
 const UIA_TIMEOUT_MS: u32 = 600;
+const UIA_TOTAL_BUDGET: Duration = Duration::from_millis(1500);
 
 /// Multi-range UIA selections above this cap are rejected (falling back to clipboard capture)
 /// rather than concatenating a truncated prefix over the user's full selection.
@@ -80,7 +83,10 @@ impl UiaReader {
     /// into a heavier accessibility mode).
     pub fn read_focused_selection(&self, max_chars: usize, target_pid: u32) -> Option<String> {
         let uia = self.automation.as_ref()?;
-        let unit_budget = selection_unit_budget(max_chars);
+        // Headroom for the newline separators inserted between up to MAX_UIA_RANGES ranges, so
+        // content alone always gets the full selection_unit_budget for limit detection.
+        let unit_budget = selection_unit_budget(max_chars).saturating_add(MAX_UIA_RANGES as usize);
+        let deadline = Instant::now() + UIA_TOTAL_BUDGET;
 
         // SAFETY: Standard UIA COM calls on the focused element only.
         unsafe {
@@ -119,6 +125,12 @@ impl UiaReader {
             let mut collected_units: usize = 0;
 
             for i in 0..count {
+                if Instant::now() >= deadline {
+                    log::debug!(
+                        "UIA selection read exceeded time budget; falling back to clipboard"
+                    );
+                    return None;
+                }
                 let remaining_units = unit_budget.saturating_sub(collected_units);
                 if remaining_units == 0 {
                     break;
@@ -138,6 +150,7 @@ impl UiaReader {
                 // Keep non-contiguous ranges separate instead of gluing words together.
                 if !collected.is_empty() && units > 0 {
                     collected.push('\n');
+                    collected_units = collected_units.saturating_add(1);
                 }
                 collected_units = collected_units.saturating_add(units);
                 collected.push_str(&bstr.to_string());
