@@ -171,7 +171,7 @@ pub enum AiError {
     #[error("stream interrupted by provider error")]
     MidStream { message: Option<String> },
     #[error("result was cut off before completion")]
-    CutOff,
+    CutOff { cost_usd: Option<f64> },
     #[error("model returned an empty result")]
     EmptyResult,
     #[error("unexpected provider error (HTTP {status})")]
@@ -195,7 +195,7 @@ impl AiError {
             Self::BadGateway { .. } => "ai_bad_gateway",
             Self::TimeoutOrNetwork { .. } => "ai_network",
             Self::MidStream { .. } => "ai_mid_stream",
-            Self::CutOff => "ai_cut_off",
+            Self::CutOff { .. } => "ai_cut_off",
             Self::EmptyResult => "ai_empty",
             Self::Unexpected { .. } => "ai_unexpected",
         }
@@ -214,7 +214,7 @@ impl AiError {
             | Self::TimeoutOrNetwork { message }
             | Self::MidStream { message }
             | Self::Unexpected { message, .. } => message.as_deref(),
-            Self::NoKey | Self::CutOff | Self::EmptyResult => None,
+            Self::NoKey | Self::CutOff { .. } | Self::EmptyResult => None,
         }
     }
 

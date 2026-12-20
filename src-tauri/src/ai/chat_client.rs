@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::ai::provider::{
     AiError, ChatRequest, Completion, Provider, ProviderKind, ReasoningMode, map_http_error,
 };
-use crate::ai::sse::{AnthropicSseParser, SseParser};
+use crate::ai::sse::SseParser;
 use crate::app_info::sanitize_log_value;
 use crate::dto::KeyTestResultDto;
 
@@ -88,9 +88,10 @@ fn local_http_client() -> Result<reqwest::Client, AiError> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                // Loopback traffic must never be routed through a system/env proxy.
+                .no_proxy()
                 .connect_timeout(LOCAL_CONNECT_TIMEOUT)
                 .read_timeout(LOCAL_DATA_IDLE_TIMEOUT)
-                .timeout(TOTAL_REQUEST_TIMEOUT)
                 .build()
                 .map_err(|err| err.to_string())
         })
@@ -389,66 +390,38 @@ impl Provider for ChatClient {
             ));
         }
 
-        let completion = match self.wire_format {
-            WireFormat::OpenAiCompat => {
-                let mut parser = SseParser::new(req.model);
-                let mut last_data_at = Instant::now();
-
-                while let Some(chunk) =
-                    response
-                        .chunk()
-                        .await
-                        .map_err(|err| AiError::TimeoutOrNetwork {
-                            message: Some(err.to_string()),
-                        })?
-                {
-                    let feed_status = parser.feed(&chunk, &mut on_delta)?;
-                    if feed_status.saw_frame {
-                        last_data_at = Instant::now();
-                    } else if last_data_at.elapsed() > self.idle_timeout {
-                        return Err(AiError::TimeoutOrNetwork {
-                            message: Some("Timed out waiting for model tokens".to_string()),
-                        });
-                    }
-                    if feed_status.done {
-                        break;
-                    }
-                }
-                parser.finish(&mut on_delta)?
-            }
-            WireFormat::Anthropic => {
-                let mut parser = AnthropicSseParser::new(req.model);
-                let mut last_data_at = Instant::now();
-
-                while let Some(chunk) =
-                    response
-                        .chunk()
-                        .await
-                        .map_err(|err| AiError::TimeoutOrNetwork {
-                            message: Some(err.to_string()),
-                        })?
-                {
-                    let feed_status = parser.feed(&chunk, &mut on_delta)?;
-                    if feed_status.saw_frame {
-                        last_data_at = Instant::now();
-                    } else if last_data_at.elapsed() > self.idle_timeout {
-                        return Err(AiError::TimeoutOrNetwork {
-                            message: Some("Timed out waiting for model tokens".to_string()),
-                        });
-                    }
-                    if feed_status.done {
-                        break;
-                    }
-                }
-                parser.finish(&mut on_delta)?
-            }
+        let mut parser = match self.wire_format {
+            WireFormat::OpenAiCompat => SseParser::openai(req.model),
+            WireFormat::Anthropic => SseParser::anthropic(req.model),
         };
+        // Reset the idle deadline on every SSE frame (including keep-alives and reasoning-only
+        // deltas), and fail if no frame arrives within it.
+        let mut last_data_at = Instant::now();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| AiError::TimeoutOrNetwork {
+                message: Some(err.to_string()),
+            })?
+        {
+            let feed_status = parser.feed(&chunk, &mut on_delta)?;
+            if feed_status.saw_frame {
+                last_data_at = Instant::now();
+            } else if last_data_at.elapsed() > self.idle_timeout {
+                return Err(AiError::TimeoutOrNetwork {
+                    message: Some("Timed out waiting for model tokens".to_string()),
+                });
+            }
+            if feed_status.done {
+                break;
+            }
+        }
+        let completion = parser.finish(&mut on_delta)?;
 
         if !completion.complete {
-            return Err(AiError::CutOff);
-        }
-        if completion.text.trim().is_empty() {
-            return Err(AiError::EmptyResult);
+            return Err(AiError::CutOff {
+                cost_usd: completion.cost_usd,
+            });
         }
 
         Ok(completion)
@@ -500,21 +473,26 @@ pub async fn test_provider_connection(
                 .ok_or(AiError::NoKey)?;
             test_openrouter_key(key).await
         }
-        ProviderKind::OpenAi | ProviderKind::Gemini => {
+        ProviderKind::OpenAi | ProviderKind::Gemini | ProviderKind::Anthropic => {
             let key = api_key
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or(AiError::NoKey)?;
-            let base = if provider == ProviderKind::OpenAi {
-                OPENAI_BASE_URL
+            let client = cloud_http_client()?;
+            let builder = if provider == ProviderKind::Anthropic {
+                client
+                    .get(format!("{ANTHROPIC_BASE_URL}/models"))
+                    .header("x-api-key", key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
             } else {
-                GEMINI_OPENAI_BASE_URL
+                let base = if provider == ProviderKind::OpenAi {
+                    OPENAI_BASE_URL
+                } else {
+                    GEMINI_OPENAI_BASE_URL
+                };
+                client.get(format!("{base}/models")).bearer_auth(key)
             };
-            let client = cloud_http_client()?;
-            let url = format!("{base}/models");
-            let response = client
-                .get(&url)
-                .bearer_auth(key)
+            let response = builder
                 .send()
                 .await
                 .map_err(|err| AiError::TimeoutOrNetwork {
@@ -523,35 +501,7 @@ pub async fn test_provider_connection(
             check_non_success(response).await?;
             Ok(KeyTestResultDto {
                 label: Some(provider.display_name().to_string()),
-                limit_remaining: None,
-                usage_daily: None,
-                usage_weekly: None,
-                usage_monthly: None,
-            })
-        }
-        ProviderKind::Anthropic => {
-            let key = api_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or(AiError::NoKey)?;
-            let client = cloud_http_client()?;
-            let url = format!("{ANTHROPIC_BASE_URL}/models");
-            let response = client
-                .get(&url)
-                .header("x-api-key", key)
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .send()
-                .await
-                .map_err(|err| AiError::TimeoutOrNetwork {
-                    message: Some(err.to_string()),
-                })?;
-            check_non_success(response).await?;
-            Ok(KeyTestResultDto {
-                label: Some(provider.display_name().to_string()),
-                limit_remaining: None,
-                usage_daily: None,
-                usage_weekly: None,
-                usage_monthly: None,
+                ..Default::default()
             })
         }
         ProviderKind::Ollama | ProviderKind::LmStudio => {
@@ -561,10 +511,7 @@ pub async fn test_provider_connection(
             let suffix = if count == 1 { "model" } else { "models" };
             Ok(KeyTestResultDto {
                 label: Some(format!("{} ({count} {suffix})", provider.display_name())),
-                limit_remaining: None,
-                usage_daily: None,
-                usage_weekly: None,
-                usage_monthly: None,
+                ..Default::default()
             })
         }
     }
@@ -719,7 +666,7 @@ pub async fn validate_custom_model(
 mod tests {
     use super::*;
     use crate::ai::models::{CURATED_MODELS, reasoning_mode_for_model};
-    use crate::ai::prompts::{Action, build_prompt, postprocess_reply};
+    use crate::ai::prompts::{Action, build_prompt, postprocess_reply_lf};
     use crate::settings::{KEY_REJECTED_AFTER_SECS, KeyHealth};
 
     #[test]
@@ -903,19 +850,27 @@ mod tests {
         let base_url = format!("http://{}", listener.local_addr().expect("addr"));
         let handle = std::thread::spawn(move || {
             let mut served = 0;
-            let mut idle_since = Instant::now();
-            // Stops once no request has arrived for a while, so an extra retry is counted.
-            while idle_since.elapsed() < Duration::from_millis(400) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                stream.set_nonblocking(false).expect("blocking");
-                read_http_request(&mut stream);
-                let response = responses.get(served).expect("unexpected extra request");
-                stream.write_all(response.as_bytes()).expect("write");
-                served += 1;
-                idle_since = Instant::now();
+            let mut idle_since: Option<Instant> = None;
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking");
+                        read_http_request(&mut stream);
+                        let response = responses.get(served).expect("unexpected extra request");
+                        stream.write_all(response.as_bytes()).expect("write");
+                        served += 1;
+                        idle_since = Some(Instant::now());
+                    }
+                    // Only start the "no more retries" idle window after the first request has
+                    // been served, so a slow test thread can never outrun the listener.
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if idle_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(400)) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("mock server accept failed: {err}"),
+                }
             }
             served
         });
@@ -1124,6 +1079,16 @@ mod tests {
     }
 
     #[test]
+    fn custom_model_input_validation_rejects_bad_ids_before_network() {
+        let too_long = "x".repeat(129);
+        for bad in ["", "   ", too_long.as_str(), "bad id"] {
+            let err = tauri::async_runtime::block_on(validate_custom_model(bad, None))
+                .expect_err("invalid custom model id must be rejected");
+            assert_eq!(err.code(), "ai_bad_request", "{bad:?}");
+        }
+    }
+
+    #[test]
     fn local_models_discovery_fetches_and_sanitizes_loopback_list() {
         let body = r#"{"data":[{"id":"qwen2.5:7b"},{"id":"llama3.2"},{"id":"llama3.2"}]}"#;
         let (base_url, server) = mock_server(vec![http_response("200 OK", body)]);
@@ -1262,7 +1227,7 @@ mod tests {
                     .await
                     .unwrap_or_else(|e| panic!("model {} failed: {e:?}", model.id));
 
-                let cleaned = postprocess_reply(&completion.text, &built);
+                let cleaned = postprocess_reply_lf(&completion.text, &built);
                 println!(
                     "[OK] {} -> finish={} chunks={} reasoning_tokens={:?} cost={:?} out={:?}",
                     model.id,
