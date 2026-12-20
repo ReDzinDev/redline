@@ -16,11 +16,11 @@ import {
   addDictionaryWord,
   cancelRewrite,
   copyToClipboard,
-  isApiError,
   lintText,
   openExternalUrl,
   recordHistoryEntry,
   rewriteText,
+  toApiError,
   toggleLintRule,
   type ActionKind,
   type ActionRequestDto,
@@ -29,33 +29,12 @@ import {
 } from "../lib/ipc";
 import { MESSAGES } from "../lib/messages";
 import { formatSourceAppLabel, isEditableTarget } from "../lib/popupLogic";
+import { INITIAL_RESULT, applyRewriteEvent, labelForAction } from "../lib/rewrite";
+import { useCopiedFlag } from "../lib/useCopiedFlag";
 
 const EDITOR_MAX_CHARS = 40_000;
 const LINT_DEBOUNCE_MS = 300;
-const COPIED_RESET_MS = 2000;
 const NO_LINTS: LintDto[] = [];
-
-const INITIAL_RESULT: ResultState = {
-  status: "idle",
-  actionLabel: "",
-  text: "",
-  partialText: "",
-  modelUsed: null,
-  costUsd: null,
-  elapsedMs: null,
-  unchanged: false,
-  error: null,
-  cutOffDetail: null,
-};
-
-function labelForAction(req: ActionRequestDto): string {
-  if (req.kind === "change_tone" && req.tone) {
-    const toneObj = MESSAGES.tones.find((t) => t.tone === req.tone);
-    return toneObj ? `Tone: ${toneObj.label}` : "Tone";
-  }
-  if (req.kind === "custom") return "Custom";
-  return MESSAGES.actions.find((a) => a.kind === req.kind)?.label ?? req.kind;
-}
 
 function countWords(text: string): number {
   const trimmed = text.trim();
@@ -100,13 +79,13 @@ export function WriteTab({
   const [result, setResult] = useState<ResultState>(INITIAL_RESULT);
   const [showDiff, setShowDiff] = useState(false);
   const [editingResult, setEditingResult] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copiedFlag, markCopied, resetCopied] = useCopiedFlag();
+  const copied = copiedFlag === true;
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lintReqIdRef = useRef(0);
   const aiReqIdRef = useRef(0);
-  const copiedTimerRef = useRef<number | null>(null);
   const latestTextRef = useRef(text);
   useEffect(() => {
     latestTextRef.current = text;
@@ -114,9 +93,6 @@ export function WriteTab({
 
   useEffect(() => {
     return () => {
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
       // Switching tabs unmounts WriteTab; stop any in-flight stream so it does not keep
       // streaming/billing into a discarded component.
       cancelRewrite().catch(() => {});
@@ -175,9 +151,9 @@ export function WriteTab({
     setResult(INITIAL_RESULT);
     setShowDiff(false);
     setEditingResult(false);
-    setCopied(false);
+    resetCopied();
     setLiveAnnouncement("");
-  }, []);
+  }, [resetCopied]);
 
   // Reset stale AI / undo / ignore state whenever a new external draft is loaded into WriteTab.
   const prevDraftRevisionRef = useRef(draftRevision);
@@ -201,64 +177,39 @@ export function WriteTab({
   // "Checking…" instead of briefly claiming there are no grammar issues.
   const lintPending = hasText && !overLimit && !lintMatchesText && !lintFailedForCurrentText;
   const effectiveLoading = hasText && !overLimit && (lintLoading || lintPending);
-  const { visible: visibleLints, fixableCount } = sliceVisibleCards(effectiveLints, ignoredIds);
+  const { fixableCount } = sliceVisibleCards(effectiveLints, ignoredIds);
 
-  const runAction = useCallback((currentText: string, req: ActionRequestDto) => {
-    if (currentText.trim().length === 0 || currentText.length > EDITOR_MAX_CHARS) return;
-    const nextRequestId = ++aiReqIdRef.current;
-    const actionLabel = labelForAction(req);
-    setActiveAction(req);
-    setLastRewriteInput(currentText);
-    setSubMode("none");
-    setShowDiff(false);
-    setEditingResult(false);
-    setCopied(false);
-    setLiveAnnouncement("");
-    setResult({
-      ...INITIAL_RESULT,
-      status: "streaming",
-      actionLabel,
-    });
+  const runAction = useCallback(
+    (currentText: string, req: ActionRequestDto) => {
+      if (currentText.trim().length === 0 || currentText.length > EDITOR_MAX_CHARS) return;
+      const nextRequestId = ++aiReqIdRef.current;
+      const actionLabel = labelForAction(req);
+      setActiveAction(req);
+      setLastRewriteInput(currentText);
+      setSubMode("none");
+      setShowDiff(false);
+      setEditingResult(false);
+      resetCopied();
+      setLiveAnnouncement("");
+      setResult({
+        ...INITIAL_RESULT,
+        status: "streaming",
+        actionLabel,
+      });
 
-    rewriteText(nextRequestId, currentText, req, (evt) => {
-      if (evt.requestId !== aiReqIdRef.current) return;
-
-      switch (evt.event) {
-        case "delta":
-          setResult((prev) => ({ ...prev, text: prev.text + evt.text }));
-          break;
-        case "complete":
-          setResult((prev) => ({
-            ...prev,
-            status: "complete",
-            text: evt.text,
-            modelUsed: evt.modelUsed,
-            costUsd: evt.costUsd,
-            elapsedMs: evt.elapsedMs,
-            unchanged: evt.unchanged,
-          }));
+      rewriteText(nextRequestId, currentText, req, (evt) => {
+        if (evt.requestId !== aiReqIdRef.current) return;
+        setResult((prev) => applyRewriteEvent(prev, evt));
+        if (evt.event === "complete") {
           setLiveAnnouncement(MESSAGES.popup.resultReadyAnnouncement);
-          break;
-        case "cutOff":
-          setResult((prev) => ({
-            ...prev,
-            status: "cut_off",
-            partialText: evt.partialText,
-            cutOffDetail: evt.detail,
-          }));
-          break;
-        case "error":
-          setResult((prev) => ({ ...prev, status: "error", error: evt.error }));
-          break;
-      }
-    }).catch((err: unknown) => {
-      if (nextRequestId !== aiReqIdRef.current) return;
-      const apiErr = isApiError(err)
-        ? err
-        : { code: "ai_unexpected", detail: String(err), retryAfterSecs: null };
-      setResult((prev) => ({ ...prev, status: "error", error: apiErr }));
-    });
-  }, []);
+        }
+      }).catch((err: unknown) => {
+        if (nextRequestId !== aiReqIdRef.current) return;
+        setResult((prev) => ({ ...prev, status: "error", error: toApiError(err) }));
+      });
+    },
+    [resetCopied],
+  );
 
   const handleSelectAction = useCallback(
     (kind: ActionKind) => {
@@ -310,6 +261,7 @@ export function WriteTab({
       setUndoStack((prev) => pushUndo(prev, text));
       onTextChange(nextText);
       if (result.status !== "idle") clearAiResult();
+      textareaRef.current?.focus();
     },
     [clearAiResult, onTextChange, result.status, text],
   );
@@ -320,6 +272,7 @@ export function WriteTab({
     setUndoStack((prev) => pushUndo(prev, text));
     onTextChange(nextText);
     if (result.status !== "idle") clearAiResult();
+    textareaRef.current?.focus();
   }, [clearAiResult, effectiveLints, ignoredIds, onTextChange, result.status, text]);
 
   const handleUndo = useCallback(() => {
@@ -328,6 +281,7 @@ export function WriteTab({
     setUndoStack(nextStack);
     onTextChange(previousText);
     if (result.status !== "idle") clearAiResult();
+    textareaRef.current?.focus();
   }, [clearAiResult, onTextChange, result.status, undoStack]);
 
   const handleAddToDictionary = useCallback(
@@ -454,14 +408,6 @@ export function WriteTab({
 
   const appLabel = sourceApp ? formatSourceAppLabel(sourceApp) : "";
   const wordCount = countWords(text);
-  // LintCardList already displays `No grammar issues` whenever `canUndo` is true and there are no visible lints.
-  const showEmptyGrammarBanner =
-    hasText &&
-    !effectiveLoading &&
-    !lintFailedForCurrentText &&
-    effectiveEnglish &&
-    visibleLints.length === 0 &&
-    undoStack.length === 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -495,7 +441,10 @@ export function WriteTab({
             ref={textareaRef}
             aria-label={MESSAGES.a11y.writeEditor}
             value={text}
-            onChange={(e) => onTextChange(e.target.value)}
+            onChange={(e) => {
+              if (result.status !== "idle") clearAiResult();
+              onTextChange(e.target.value);
+            }}
             placeholder={MESSAGES.write.placeholder}
             className="min-h-40 flex-1 resize-none rounded-md border border-line-strong bg-canvas p-3 text-sm leading-relaxed text-ink outline-none focus-visible:ring-2 focus-visible:ring-accent"
           />
@@ -515,6 +464,7 @@ export function WriteTab({
             lints={effectiveLints}
             ignoredIds={ignoredIds}
             canUndo={undoStack.length > 0}
+            showNoIssuesWhenEmpty
             onApply={handleApplyLint}
             onIgnore={(id) =>
               setIgnoredIds((prev) => {
@@ -529,9 +479,6 @@ export function WriteTab({
             onUndo={handleUndo}
             onSelectCard={handleSelectCard}
           />
-          {showEmptyGrammarBanner && (
-            <p className="text-xs text-ink-muted">{MESSAGES.grammar.noIssues}</p>
-          )}
         </aside>
       </div>
 
@@ -569,16 +516,7 @@ export function WriteTab({
         }}
         onCopy={(val) => {
           copyToClipboard(val)
-            .then(() => {
-              setCopied(true);
-              if (copiedTimerRef.current !== null) {
-                window.clearTimeout(copiedTimerRef.current);
-              }
-              copiedTimerRef.current = window.setTimeout(() => {
-                setCopied(false);
-                copiedTimerRef.current = null;
-              }, COPIED_RESET_MS);
-            })
+            .then(() => markCopied(true))
             .catch(() => {});
         }}
         onOpenSettings={onOpenSettings}

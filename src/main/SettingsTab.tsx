@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import {
   addDictionaryWord,
   checkForUpdate,
@@ -33,8 +33,7 @@ import {
 import { formatApiError, getProviderMeta, MESSAGES, PROVIDERS } from "../lib/messages";
 import { formatRecordedShortcut } from "../lib/shortcut";
 import { applyTheme, type ThemePreference } from "../lib/theme";
-
-const COPIED_RESET_MS = 2000;
+import { useCopiedFlag } from "../lib/useCopiedFlag";
 
 type Feedback =
   | { kind: "info"; headline: string; detail?: string | null; showCreditsLink?: boolean }
@@ -61,7 +60,7 @@ interface SettingsTabProps {
   status: AppStatusDto;
   settings: SettingsDto;
   models: ModelOptionDto[];
-  onStatusChange: (next: AppStatusDto) => void;
+  onStatusChange: Dispatch<SetStateAction<AppStatusDto>>;
   onSettingsChange: (next: SettingsDto) => void;
 }
 
@@ -108,16 +107,7 @@ export function SettingsTab({
   const [downloadFinished, setDownloadFinished] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckDto | null>(null);
   const [updateError, setUpdateError] = useState<Feedback | null>(null);
-  const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
-  const diagTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (diagTimerRef.current !== null) {
-        window.clearTimeout(diagTimerRef.current);
-      }
-    };
-  }, []);
+  const [diagnosticsCopied, markDiagnosticsCopied] = useCopiedFlag();
 
   useEffect(() => {
     if (!recordingHotkey) return;
@@ -135,7 +125,7 @@ export function SettingsTab({
       saveHotkey(combo)
         .then((updated) => {
           onSettingsChange(updated);
-          onStatusChange({ ...status, hotkey: updated.hotkey, hotkeyConflict: null });
+          onStatusChange((prev) => ({ ...prev, hotkey: updated.hotkey, hotkeyConflict: null }));
         })
         .catch((err: unknown) => {
           setGeneralFeedback(errorToFeedback(err));
@@ -143,7 +133,7 @@ export function SettingsTab({
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onSettingsChange, onStatusChange, recordingHotkey, status]);
+  }, [onSettingsChange, onStatusChange, recordingHotkey]);
 
   const activeProviderHasKey = providerMeta.isLocal
     ? true
@@ -170,12 +160,11 @@ export function SettingsTab({
           : (updated.providerModels[nextProvider] ?? nextMeta.defaultModel),
       );
       setLocalModels([]);
-      const nextReady = nextMeta.isLocal ? true : (status.providerKeyStatus[nextProvider] ?? false);
-      onStatusChange({
-        ...status,
+      onStatusChange((prev) => ({
+        ...prev,
         activeProvider: nextProvider,
-        hasApiKey: nextReady,
-      });
+        hasApiKey: nextMeta.isLocal ? true : (prev.providerKeyStatus[nextProvider] ?? false),
+      }));
       setFeedback({
         kind: "info",
         headline: MESSAGES.settings.providerSavedNotice(nextMeta.label),
@@ -243,11 +232,11 @@ export function SettingsTab({
     try {
       const saved = await saveApiKey(keyInput, activeProvider);
       setKeyInput("");
-      onStatusChange({
-        ...status,
+      onStatusChange((prev) => ({
+        ...prev,
         hasApiKey: saved,
-        providerKeyStatus: { ...status.providerKeyStatus, [activeProvider]: saved },
-      });
+        providerKeyStatus: { ...prev.providerKeyStatus, [activeProvider]: saved },
+      }));
       setFeedback({ kind: "info", headline: MESSAGES.settings.keySavedNotice });
     } catch (err: unknown) {
       setFeedback(errorToFeedback(err));
@@ -262,11 +251,11 @@ export function SettingsTab({
     try {
       const saved = await deleteApiKey(activeProvider);
       setKeyInput("");
-      onStatusChange({
-        ...status,
+      onStatusChange((prev) => ({
+        ...prev,
         hasApiKey: saved,
-        providerKeyStatus: { ...status.providerKeyStatus, [activeProvider]: saved },
-      });
+        providerKeyStatus: { ...prev.providerKeyStatus, [activeProvider]: saved },
+      }));
       setFeedback({ kind: "info", headline: MESSAGES.settings.keyRemovedNotice });
     } catch (err: unknown) {
       setFeedback(errorToFeedback(err));
@@ -359,14 +348,7 @@ export function SettingsTab({
         `Autostart: ${summary.autostartEnabled}, History: ${summary.historyEnabled}, Recovered: settings=${summary.settingsRecovered}, history=${summary.historyRecovered}`,
       ];
       await copyToClipboard(lines.join("\n"));
-      setDiagnosticsCopied(true);
-      if (diagTimerRef.current !== null) {
-        window.clearTimeout(diagTimerRef.current);
-      }
-      diagTimerRef.current = window.setTimeout(() => {
-        setDiagnosticsCopied(false);
-        diagTimerRef.current = null;
-      }, COPIED_RESET_MS);
+      markDiagnosticsCopied(true);
     } catch {
       // Ignore diagnostics copy failure.
     }
@@ -511,7 +493,7 @@ export function SettingsTab({
             onChange={(e) => {
               const next = e.target.checked;
               setAutostartEnabled(next)
-                .then((actual) => onStatusChange({ ...status, autostartEnabled: actual }))
+                .then((actual) => onStatusChange((prev) => ({ ...prev, autostartEnabled: actual })))
                 .catch((err: unknown) => setGeneralFeedback(errorToFeedback(err)));
             }}
             className="rounded-sm accent-accent focus-visible:ring-2 focus-visible:ring-accent"

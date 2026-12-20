@@ -9,6 +9,8 @@ interface LintCardListProps {
   lints: LintDto[];
   ignoredIds: ReadonlySet<string>;
   canUndo: boolean;
+  /** Render the existing "No grammar issues" header even with no undo history (Write tab). */
+  showNoIssuesWhenEmpty?: boolean;
   highlightedLintId?: string | null;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -28,6 +30,7 @@ export function LintCardList({
   lints,
   ignoredIds,
   canUndo,
+  showNoIssuesWhenEmpty = false,
   highlightedLintId,
   collapsed = false,
   onToggleCollapse,
@@ -54,15 +57,13 @@ export function LintCardList({
     });
   }
 
-  if (loading && lints.length === 0) {
-    return <p className="text-xs text-ink-muted">{MESSAGES.grammar.checking}</p>;
-  }
+  const checking = loading && lints.length === 0;
 
-  if (!english) {
+  if (!english && !checking) {
     return <p className="text-xs text-ink-muted">{MESSAGES.grammar.englishOnly}</p>;
   }
 
-  if (visible.length === 0 && !canUndo && !checkFailed) {
+  if (!checking && visible.length === 0 && !canUndo && !checkFailed && !showNoIssuesWhenEmpty) {
     return null;
   }
 
@@ -74,11 +75,13 @@ export function LintCardList({
             role={checkFailed && visible.length === 0 ? "status" : undefined}
             className="text-2xs font-medium text-ink-secondary"
           >
-            {visible.length > 0
-              ? MESSAGES.grammar.issuesCount(visible.length + overflowCount)
-              : checkFailed
-                ? MESSAGES.grammar.checkFailed
-                : MESSAGES.grammar.noIssues}
+            {checking
+              ? MESSAGES.grammar.checking
+              : visible.length > 0
+                ? MESSAGES.grammar.issuesCount(visible.length + overflowCount)
+                : checkFailed
+                  ? MESSAGES.grammar.checkFailed
+                  : MESSAGES.grammar.noIssues}
           </span>
           {onToggleCollapse && visible.length > 0 && (
             <button
@@ -124,7 +127,7 @@ export function LintCardList({
         </div>
       </div>
 
-      {visible.length > 0 && !collapsed && (
+      {!checking && visible.length > 0 && !collapsed && (
         <div ref={listRef} className="max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
           {visible.map((lint, idx) => {
             const isHighlighted = highlightedLintId === lint.id;

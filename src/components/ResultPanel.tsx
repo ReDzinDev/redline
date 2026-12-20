@@ -1,6 +1,7 @@
 import type { ActionRequestDto, ApiErrorDto } from "../lib/ipc";
 import { formatApiError, MESSAGES } from "../lib/messages";
 import { formatCostUsd, formatElapsedSeconds, type AiRunStatus } from "../lib/popupLogic";
+import { shortModelName } from "../lib/rewrite";
 import { DiffView } from "./DiffView";
 
 export interface ResultState {
@@ -326,9 +327,4 @@ export function ResultPanel({
       )}
     </section>
   );
-}
-
-function shortModelName(modelId: string): string {
-  const parts = modelId.split("/");
-  return parts[parts.length - 1] ?? modelId;
 }

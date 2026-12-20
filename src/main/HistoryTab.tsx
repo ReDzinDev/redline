@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { DiffView } from "../components/DiffView";
 import {
   clearHistory,
@@ -12,8 +12,8 @@ import {
 } from "../lib/ipc";
 import { MESSAGES } from "../lib/messages";
 import { formatCostUsd, formatSourceAppLabel } from "../lib/popupLogic";
-
-const COPIED_RESET_MS = 2000;
+import { shortModelName } from "../lib/rewrite";
+import { useCopiedFlag } from "../lib/useCopiedFlag";
 
 interface HistoryTabProps {
   historyEnabled: boolean;
@@ -31,8 +31,7 @@ export function HistoryTab({
   const [entries, setEntries] = useState<HistoryEntryDto[]>([]);
   const [usage, setUsage] = useState<UsageSummaryDto | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const copiedTimerRef = useRef<number | null>(null);
+  const [copiedKey, markCopied] = useCopiedFlag<string>();
 
   const loadData = useCallback(() => {
     getHistory()
@@ -56,9 +55,6 @@ export function HistoryTab({
 
     return () => {
       if (unlisten) unlisten();
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
     };
   }, [loadData]);
 
@@ -85,14 +81,7 @@ export function HistoryTab({
   async function handleCopy(key: string, value: string) {
     try {
       await copyToClipboard(value);
-      setCopiedKey(key);
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
-      copiedTimerRef.current = window.setTimeout(() => {
-        setCopiedKey(null);
-        copiedTimerRef.current = null;
-      }, COPIED_RESET_MS);
+      markCopied(key);
     } catch {
       // Ignore
     }
@@ -186,7 +175,7 @@ export function HistoryTab({
               formatTimestamp(entry.timestampMs),
               entry.action,
               appLabel,
-              shortModel(entry.model),
+              shortModelName(entry.model),
               cost,
             ]
               .filter(Boolean)
@@ -283,9 +272,4 @@ function formatTimestamp(ms: number): string {
   } catch {
     return "";
   }
-}
-
-function shortModel(modelId: string): string {
-  const parts = modelId.split("/");
-  return parts[parts.length - 1] ?? modelId;
 }

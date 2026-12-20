@@ -37,6 +37,7 @@ import {
   rewriteText,
   setPopupHasProgress,
   startPopupDrag,
+  toApiError,
   toggleLintRule,
   type AcceptHistoryMetaDto,
   type ActionKind,
@@ -50,33 +51,9 @@ import {
   resolveEnterAction,
   shouldIgnoreGlobalEnter,
 } from "../lib/popupLogic";
+import { INITIAL_RESULT, applyRewriteEvent, labelForAction } from "../lib/rewrite";
 import { applyTheme } from "../lib/theme";
-
-const COPIED_RESET_MS = 2000;
-
-const INITIAL_RESULT: ResultState = {
-  status: "idle",
-  actionLabel: "",
-  text: "",
-  partialText: "",
-  modelUsed: null,
-  costUsd: null,
-  elapsedMs: null,
-  unchanged: false,
-  error: null,
-  cutOffDetail: null,
-};
-
-function labelForAction(req: ActionRequestDto): string {
-  if (req.kind === "change_tone" && req.tone) {
-    const toneObj = MESSAGES.tones.find((t) => t.tone === req.tone);
-    return toneObj ? `Tone: ${toneObj.label}` : "Tone";
-  }
-  if (req.kind === "custom") {
-    return "Custom";
-  }
-  return MESSAGES.actions.find((a) => a.kind === req.kind)?.label ?? req.kind;
-}
+import { useCopiedFlag } from "../lib/useCopiedFlag";
 
 export function PopupApp() {
   const [phase, setPhase] = useState<"capturing" | "ready" | "error">("capturing");
@@ -92,7 +69,8 @@ export function PopupApp() {
   const [result, setResult] = useState<ResultState>(INITIAL_RESULT);
   const [showDiff, setShowDiff] = useState(false);
   const [editingResult, setEditingResult] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copiedFlag, markCopied, resetCopied] = useCopiedFlag();
+  const copied = copiedFlag === true;
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const [fallbackNotice, setFallbackNotice] = useState<{
     kind: "info" | "error";
@@ -113,7 +91,6 @@ export function PopupApp() {
   const aiRequestIdRef = useRef(0);
   const lintRequestIdRef = useRef(0);
   const expandedRef = useRef(false);
-  const copiedTimerRef = useRef<number | null>(null);
   const acceptInFlightRef = useRef(false);
   // Synchronous mirror of fallbackNotice.kind so the global keydown handler and accept guard see
   // the result of a just-finished accept without waiting for a passive effect to re-subscribe.
@@ -138,9 +115,6 @@ export function PopupApp() {
 
     return () => {
       if (unlistenTheme) unlistenTheme();
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
     };
   }, []);
 
@@ -175,85 +149,52 @@ export function PopupApp() {
     setResult(INITIAL_RESULT);
     setShowDiff(false);
     setEditingResult(false);
-    setCopied(false);
+    resetCopied();
     setLiveAnnouncement("");
-  }, []);
+  }, [resetCopied]);
 
-  const runAction = useCallback((currentText: string, req: ActionRequestDto) => {
-    const nextRequestId = ++aiRequestIdRef.current;
-    const actionLabel = labelForAction(req);
-    setActiveAction(req);
-    setLastRewriteInput(currentText);
-    setSubMode("none");
-    setShowDiff(false);
-    setEditingResult(false);
-    setCopied(false);
-    setLiveAnnouncement("");
-    setLintsExpandedDuringResult(false);
-    setResult({
-      ...INITIAL_RESULT,
-      status: "streaming",
-      actionLabel,
-    });
+  const runAction = useCallback(
+    (currentText: string, req: ActionRequestDto) => {
+      const nextRequestId = ++aiRequestIdRef.current;
+      const actionLabel = labelForAction(req);
+      setActiveAction(req);
+      setLastRewriteInput(currentText);
+      setSubMode("none");
+      setShowDiff(false);
+      setEditingResult(false);
+      resetCopied();
+      setLiveAnnouncement("");
+      setLintsExpandedDuringResult(false);
+      setResult({
+        ...INITIAL_RESULT,
+        status: "streaming",
+        actionLabel,
+      });
 
-    rewriteText(nextRequestId, currentText, req, (evt) => {
-      if (evt.requestId !== aiRequestIdRef.current) return;
-
-      switch (evt.event) {
-        case "delta":
-          setResult((prev) => ({
-            ...prev,
-            text: prev.text + evt.text,
-          }));
-          break;
-        case "complete":
-          setResult((prev) => ({
-            ...prev,
-            status: "complete",
-            text: evt.text,
-            modelUsed: evt.modelUsed,
-            costUsd: evt.costUsd,
-            elapsedMs: evt.elapsedMs,
-            unchanged: evt.unchanged,
-          }));
+      rewriteText(nextRequestId, currentText, req, (evt) => {
+        if (evt.requestId !== aiRequestIdRef.current) return;
+        setResult((prev) => applyRewriteEvent(prev, evt));
+        if (evt.event === "complete") {
           setLiveAnnouncement(MESSAGES.popup.resultReadyAnnouncement);
-          break;
-        case "cutOff":
-          setResult((prev) => ({
-            ...prev,
-            status: "cut_off",
-            partialText: evt.partialText,
-            cutOffDetail: evt.detail,
-          }));
-          break;
-        case "error":
-          setResult((prev) => ({
-            ...prev,
-            status: "error",
-            error: evt.error,
-          }));
-          break;
-      }
-    }).catch((err: unknown) => {
-      if (nextRequestId !== aiRequestIdRef.current) return;
-      const apiErr = isApiError(err)
-        ? err
-        : { code: "ai_unexpected", detail: String(err), retryAfterSecs: null };
-      setResult((prev) => ({
-        ...prev,
-        status: "error",
-        error: apiErr,
-      }));
-    });
-  }, []);
+        }
+      }).catch((err: unknown) => {
+        if (nextRequestId !== aiRequestIdRef.current) return;
+        setResult((prev) => ({ ...prev, status: "error", error: toApiError(err) }));
+      });
+    },
+    [resetCopied],
+  );
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     listenPopupSession((evt) => {
+      // Session ids only grow; ignore a stale Ready/Error event from an older session that
+      // raced a newer Capturing event.
+      if (evt.sessionId < sessionIdRef.current) return;
       sessionIdRef.current = evt.sessionId;
       aiRequestIdRef.current += 1;
       lintRequestIdRef.current += 1;
-      setCopied(false);
+      resetCopied();
       setShowDiff(false);
       setEditingResult(false);
       fallbackNoticeKindRef.current = "none";
@@ -315,7 +256,7 @@ export function PopupApp() {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [runAction, runLint]);
+  }, [resetCopied, runAction, runLint]);
 
   const { visible: visibleLints, fixableCount } = sliceVisibleCards(lints, ignoredIds);
   const shouldExpand = result.status !== "idle" || subMode !== "none" || visibleLints.length >= 2;
@@ -474,13 +415,18 @@ export function PopupApp() {
         setFallbackNotice(null);
       }
       acceptInFlightRef.current = true;
+      const sessionAtStart = sessionIdRef.current;
       try {
-        const res = await acceptPopupResult(sessionIdRef.current, textToPaste, historyMeta);
+        const res = await acceptPopupResult(sessionAtStart, textToPaste, historyMeta);
+        // A new capture session started while the accept was in flight: its UI state must not
+        // receive this session's fallback notice or error.
+        if (sessionIdRef.current !== sessionAtStart) return;
         if (res.outcome === "copied_fallback") {
           fallbackNoticeKindRef.current = "info";
           setFallbackNotice({ kind: "info", text: MESSAGES.popup.copiedFallbackNotice });
         }
       } catch (err: unknown) {
+        if (sessionIdRef.current !== sessionAtStart) return;
         const headline = isApiError(err) ? formatApiError(err).headline : "Couldn't paste text.";
         fallbackNoticeKindRef.current = "error";
         setFallbackNotice({ kind: "error", text: headline });
@@ -491,21 +437,17 @@ export function PopupApp() {
     [],
   );
 
-  const handleCopy = useCallback(async (value: string) => {
-    try {
-      await copyToClipboard(value);
-      setCopied(true);
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
+  const handleCopy = useCallback(
+    async (value: string) => {
+      try {
+        await copyToClipboard(value);
+        markCopied(true);
+      } catch {
+        // Ignore copy failure.
       }
-      copiedTimerRef.current = window.setTimeout(() => {
-        setCopied(false);
-        copiedTimerRef.current = null;
-      }, COPIED_RESET_MS);
-    } catch {
-      // Ignore copy failure.
-    }
-  }, []);
+    },
+    [markCopied],
+  );
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {

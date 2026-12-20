@@ -68,6 +68,18 @@ export function MainApp() {
     setActiveTab(next);
   }, []);
 
+  // The popup can change settings (+ Dict / Hide rule) and recent custom instructions; refresh
+  // when this window regains focus so open tabs show the persisted values.
+  useEffect(() => {
+    const refreshSettings = () => {
+      getSettings()
+        .then(setSettings)
+        .catch(() => {});
+    };
+    window.addEventListener("focus", refreshSettings);
+    return () => window.removeEventListener("focus", refreshSettings);
+  }, []);
+
   const handleEditorTextChange = useCallback((next: string) => {
     setEditorText(next);
     persistDraft(next);
@@ -311,7 +323,11 @@ export function MainApp() {
             status={status}
             settings={settings}
             models={models}
-            onStatusChange={setStatus}
+            onStatusChange={(update) =>
+              setStatus((prev) =>
+                prev === null ? prev : typeof update === "function" ? update(prev) : update,
+              )
+            }
             onSettingsChange={(next) => {
               if (next.provider !== settings.provider) {
                 refreshModelsForProvider(next.provider);
