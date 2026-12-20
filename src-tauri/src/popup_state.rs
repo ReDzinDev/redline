@@ -61,10 +61,15 @@ impl PopupLifecycle {
         self.activated_at = None;
     }
 
-    pub fn activate_after_capture(&mut self, now: Instant) {
+    /// Returns false (leaving the phase untouched) when the popup is no longer Capturing, e.g. a
+    /// hotkey hid it or a newer session replaced it while capture was finishing.
+    pub fn activate_after_capture(&mut self, now: Instant) -> bool {
         if self.phase == PopupPhase::Capturing {
             self.phase = PopupPhase::Visible;
             self.activated_at = Some(now);
+            true
+        } else {
+            false
         }
     }
 
@@ -275,5 +280,8 @@ mod tests {
         lc.hide();
         assert_eq!(lc.phase(), PopupPhase::Hidden);
         assert!(!lc.can_start_drag());
+        // A stale capture finishing after hide must not reactivate the popup.
+        assert!(!lc.activate_after_capture(t1));
+        assert!(lc.is_hidden());
     }
 }

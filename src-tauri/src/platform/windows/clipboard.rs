@@ -450,6 +450,10 @@ fn clipboard_sequence_if_owned_by(owner: HWND) -> Option<u32> {
 pub struct ClipboardTextRead {
     pub text: Option<String>,
     pub too_large: bool,
+    /// Sequence number immediately after opening the clipboard, before `GetClipboardData`.
+    /// Delayed-rendered (OLE) formats bump the sequence during the read itself, so callers use
+    /// this value to verify the clipboard still held the copy they observed.
+    pub sequence_before_read: u32,
     /// Clipboard sequence number observed while still holding `OpenClipboard` after reading.
     pub sequence: u32,
 }
@@ -460,6 +464,7 @@ pub struct ClipboardTextRead {
 /// callers can restore the snapshot only if no other app has replaced the clipboard since.
 pub fn read_unicode_text(max_chars: usize) -> Result<ClipboardTextRead, ClipboardError> {
     let _guard = open_clipboard_with_retry(None)?;
+    let sequence_before_read = sequence_number();
     let mut text = None;
     let mut too_large = false;
 
@@ -495,6 +500,7 @@ pub fn read_unicode_text(max_chars: usize) -> Result<ClipboardTextRead, Clipboar
     Ok(ClipboardTextRead {
         text,
         too_large,
+        sequence_before_read,
         sequence,
     })
 }

@@ -158,7 +158,7 @@ fn build_log_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 
 fn on_hotkey_pressed(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if state.hotkey_paused.load(Ordering::SeqCst) {
+    if state.hotkey_paused.load(Ordering::SeqCst) || state.quitting.load(Ordering::SeqCst) {
         return;
     }
 
@@ -282,16 +282,36 @@ fn on_hotkey_pressed(app: &AppHandle) {
                     started.elapsed().as_millis()
                 );
 
-                *state
-                    .active_capture
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveCapture {
-                    session_id,
-                    target: captured.target,
-                    original_line_ending,
-                });
+                // Store the capture atomically with the Capturing -> Visible transition so a
+                // hotkey hide or a newer session racing this task cannot leave the popup shown
+                // with a Hidden phase or overwrite the newer session's capture.
+                let activated = {
+                    let mut active = state
+                        .active_capture
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut popup = state
+                        .popup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.session_counter.load(Ordering::SeqCst) == session_id
+                        && popup.is_capturing()
+                    {
+                        *active = Some(ActiveCapture {
+                            session_id,
+                            target: captured.target,
+                            original_line_ending,
+                        });
+                        popup.activate_after_capture(Instant::now())
+                    } else {
+                        false
+                    }
+                };
+                if !activated {
+                    return;
+                }
 
-                windows_mgr::activate_popup_after_capture(&app_handle);
+                windows_mgr::show_popup_and_focus(&app_handle);
 
                 let _ = app_handle.emit_to(
                     WINDOW_POPUP,
@@ -307,6 +327,46 @@ fn on_hotkey_pressed(app: &AppHandle) {
             }
             Ok(Err(err)) => {
                 let code = err.code().to_string();
+                // Under the same locks as the success path, verify this is still the current
+                // capturing session before clearing capture state or stashing a long-selection
+                // draft; a newer session's state must never be overwritten by a stale task.
+                let activated = {
+                    let mut active = state
+                        .active_capture
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut popup = state
+                        .popup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.session_counter.load(Ordering::SeqCst) == session_id
+                        && popup.is_capturing()
+                    {
+                        popup.activate_after_capture(Instant::now());
+                        *active = None;
+                        if let CaptureError::SelectionTooLong {
+                            text: Some(raw_text),
+                            ..
+                        } = &err
+                        {
+                            let (normalized, _) = normalize_line_endings(raw_text);
+                            *state
+                                .pending_too_long_draft
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(PendingEditorDraft {
+                                    text: normalized,
+                                    source_app: Some(source_app.clone()),
+                                });
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !activated {
+                    return;
+                }
                 log::info!(
                     "capture ended with error: session={} code={} app={} elapsed_ms={}",
                     session_id,
@@ -314,28 +374,7 @@ fn on_hotkey_pressed(app: &AppHandle) {
                     source_app,
                     started.elapsed().as_millis()
                 );
-                *state
-                    .active_capture
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-
-                if let CaptureError::SelectionTooLong {
-                    text: Some(raw_text),
-                    ..
-                } = err
-                {
-                    let (normalized, _) = normalize_line_endings(&raw_text);
-                    *state
-                        .pending_too_long_draft
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(PendingEditorDraft {
-                            text: normalized,
-                            source_app: Some(source_app.clone()),
-                        });
-                }
-
-                windows_mgr::activate_popup_after_capture(&app_handle);
+                windows_mgr::show_popup_and_focus(&app_handle);
 
                 let _ = app_handle.emit_to(
                     WINDOW_POPUP,
