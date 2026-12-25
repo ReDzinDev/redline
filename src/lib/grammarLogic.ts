@@ -1,4 +1,4 @@
-import { diffWordsWithSpace } from "diff";
+import { diffArrays } from "diff";
 
 /**
  * Pure grammar-fix logic (Apply guard, safe Fix all reverse order, Undo stack,
@@ -121,8 +121,13 @@ interface TextEdit {
   text: string;
 }
 
+function splitWords(text: string): string[] {
+  const words = new Intl.Segmenter(undefined, { granularity: "word" });
+  return Array.from(words.segment(text), (word) => word.segment);
+}
+
 function editsBetween(from: string, to: string): TextEdit[] {
-  const parts = diffWordsWithSpace(from, to, { timeout: 250, maxEditLength: 4000 });
+  const parts = diffArrays(splitWords(from), splitWords(to), { timeout: 250 });
   if (!parts) {
     // Too different to compare word by word: one edit between the shared start and end.
     const shorter = Math.min(from.length, to.length);
@@ -137,8 +142,9 @@ function editsBetween(from: string, to: string): TextEdit[] {
   let position = 0;
   let open: TextEdit | null = null;
   for (const part of parts) {
+    const value = part.value.join("");
     if (!part.added && !part.removed) {
-      position += part.value.length;
+      position += value.length;
       open = null;
       continue;
     }
@@ -147,50 +153,57 @@ function editsBetween(from: string, to: string): TextEdit[] {
       edits.push(open);
     }
     if (part.added) {
-      open.text += part.value;
+      open.text += value;
     } else {
-      position += part.value.length;
+      position += value.length;
       open.end = position;
     }
   }
   return edits;
 }
 
-/**
- * Takes `change` back out of `current` and keeps every edit made since. Where a later edit touched
- * the changed words themselves, those words stay as the user left them.
- */
-function revertChange(change: TextChange, current: string): string {
-  if (current === change.after || current.trim().length === 0) return change.before;
+function overlapsAny(edit: TextEdit, others: TextEdit[]): boolean {
+  return others.some((other) => other.start < edit.end && edit.start < other.end);
+}
 
-  const later = editsBetween(change.after, current);
-  const reverts = editsBetween(change.after, change.before).filter(
-    (revert) => !later.some((edit) => edit.start < revert.end && revert.start < edit.end),
-  );
-  const edits = [...reverts, ...later].sort((a, b) => a.start - b.start || a.end - b.end);
-
+function applyEdits(text: string, edits: TextEdit[]): string {
   let result = "";
   let cursor = 0;
-  for (const edit of edits) {
-    result += change.after.slice(cursor, edit.start) + edit.text;
+  for (const edit of [...edits].sort((a, b) => a.start - b.start || a.end - b.end)) {
+    result += text.slice(cursor, edit.start) + edit.text;
     cursor = edit.end;
   }
-  return result + change.after.slice(cursor);
+  return result + text.slice(cursor);
 }
 
 /**
- * Undoes the newest change that can still be taken back. Changes that can't be, because the user
- * has since edited those words, stay in `changes`. Returns `null` when there is nothing to undo.
+ * Takes the newest change back out of `current` and keeps every edit made since. Changed words the
+ * user has edited stay as the user left them. If that covers the whole change, its words do go
+ * back, and the user's version is put on the stack so the next Undo returns it.
  */
 export function undoLatestChange(
   changes: readonly TextChange[],
   current: string,
 ): { text: string; changes: TextChange[] } | null {
-  for (let i = changes.length - 1; i >= 0; i -= 1) {
-    const text = revertChange(changes[i]!, current);
-    if (text !== current) return { text, changes: changes.filter((_, index) => index !== i) };
+  const change = changes.at(-1);
+  if (!change) return null;
+  const rest = changes.slice(0, -1);
+  if (current === change.after || current.trim().length === 0) {
+    return { text: change.before, changes: rest };
   }
-  return null;
+
+  const later = editsBetween(change.after, current);
+  const reverts = editsBetween(change.after, change.before);
+  const untouched = reverts.filter((revert) => !overlapsAny(revert, later));
+  if (untouched.length > 0) {
+    return { text: applyEdits(change.after, [...untouched, ...later]), changes: rest };
+  }
+
+  const elsewhere = later.filter((edit) => !overlapsAny(edit, reverts));
+  const text = applyEdits(change.after, [...reverts, ...elsewhere]);
+  // The user already changed those words back by hand: go on to the change before.
+  if (text === current) return undoLatestChange(rest, current);
+  return { text, changes: [...rest, { before: current, after: text }] };
 }
 
 export function sliceVisibleCards(

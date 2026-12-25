@@ -138,21 +138,43 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
     );
   });
 
-  it("leaves a fixed word the user has edited and undoes the change before it", () => {
+  it("swaps a fixed word the user has edited and gives it back on the next Undo", () => {
     const first = { before: "Teh cat recieve.", after: "The cat recieve." };
     const second = { before: "The cat recieve.", after: "The cat receive." };
-    const undone = undoLatestChange([first, second], "The cat received.");
-    expect(undone).toEqual({ text: "Teh cat received.", changes: [second] });
-    expect(undoLatestChange([second], "The cat received.")).toBeNull();
+    const typed = "The cat received. It ran.";
+
+    const once = undoLatestChange([first, second], typed);
+    expect(once?.text).toBe("The cat recieve. It ran.");
+    const twice = undoLatestChange(once!.changes, once!.text);
+    expect(twice).toEqual({ text: typed, changes: [first] });
+    expect(undoLatestChange(twice!.changes, twice!.text)?.text).toBe("Teh cat received. It ran.");
   });
 
-  it("undoes a rewrite too different to compare word by word and keeps typing around it", () => {
-    const words = (prefix: string) =>
-      Array.from({ length: 3000 }, (_, i) => `${prefix}${i}`).join(" ");
-    const changes = [{ before: words("a"), after: words("b") }];
-    expect(undoLatestChange(changes, `Hi. ${words("b")} Bye.`)?.text).toBe(
-      `Hi. ${words("a")} Bye.`,
+  it("skips a fix the user already changed back by hand", () => {
+    const first = { before: "Teh cat recieve.", after: "The cat recieve." };
+    const second = { before: "The cat recieve.", after: "The cat receive." };
+    expect(undoLatestChange([first, second], "The cat recieve.")).toEqual({
+      text: "Teh cat recieve.",
+      changes: [],
+    });
+  });
+
+  it("compares whole words in other alphabets", () => {
+    const changes = [{ before: "Моя кошка любит рыбу", after: "Наша собака обожает мясо" }];
+    expect(undoLatestChange(changes, "Наша собачка обожает мясо")?.text).toBe(
+      "Моя собачка любит рыбу",
     );
+  });
+
+  it("undoes a long rewrite with an edit in the middle without losing either version", () => {
+    const words = (prefix: string) =>
+      Array.from({ length: 6000 }, (_, i) => `${prefix}${i}`).join(" ");
+    const changes = [{ before: words("a"), after: words("b") }];
+    const typed = `Hi. ${words("b").replace("b3000", "b3000 typed")} Bye.`;
+
+    const once = undoLatestChange(changes, typed);
+    expect(once?.text).toBe(`Hi. ${words("a")} Bye.`);
+    expect(undoLatestChange(once!.changes, once!.text)).toEqual({ text: typed, changes: [] });
   });
 
   it("drops stale out-of-order lint responses", () => {
