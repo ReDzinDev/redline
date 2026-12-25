@@ -386,13 +386,15 @@ export function WriteTab({
         const matched = MESSAGES.actions.find((a) => a.key === e.key);
         if (matched) {
           e.preventDefault();
-          handleSelectAction(matched.kind);
+          // Holding a key repeats keydown: each repeat would start another paid rewrite.
+          if (!e.repeat) handleSelectAction(matched.kind);
         }
         return;
       }
 
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (isEditableTarget(tagName, isContentEditable)) return;
+      if (e.repeat) return;
 
       if (subMode === "tone") {
         const matchedTone = MESSAGES.tones.find((t) => t.key === e.key);

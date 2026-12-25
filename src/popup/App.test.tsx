@@ -173,6 +173,29 @@ describe("PopupApp integration", () => {
     );
   });
 
+  it("starts one rewrite when an action key is held down", async () => {
+    render(<PopupApp />);
+    emitReady("Draft sentence.");
+
+    fireEvent.keyDown(window, { key: "1" });
+    for (let i = 0; i < 15; i++) fireEvent.keyDown(window, { key: "1", repeat: true });
+    expect(mocks.rewriteText).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyUp(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "1" });
+    expect(mocks.rewriteText).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels the repeated clicks of Enter held on a focused action button", () => {
+    render(<PopupApp />);
+    emitReady("Draft sentence.");
+
+    // jsdom does not turn Enter into a click; the browser does, unless keydown is cancelled.
+    const improveBtn = screen.getByRole("button", { name: /Improve/i });
+    expect(fireEvent.keyDown(improveBtn, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(improveBtn, { key: "Enter", repeat: true })).toBe(false);
+  });
+
   it("uses disclosure semantics for picker actions and labels the custom instruction input", async () => {
     render(<PopupApp />);
     emitReady("Draft sentence.");
