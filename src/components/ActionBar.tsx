@@ -27,7 +27,13 @@ export function ActionBar({
   onRunCustom,
 }: ActionBarProps) {
   return (
-    <div className="shrink-0 space-y-2">
+    <div
+      className="shrink-0 space-y-2"
+      // Holding Enter clicks the focused button again and again: each click is a paid rewrite.
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && e.repeat) e.preventDefault();
+      }}
+    >
       <div className="flex flex-wrap gap-1.5" role="toolbar" aria-label={MESSAGES.a11y.aiActions}>
         {MESSAGES.actions.map((item) => {
           const isSelected =
