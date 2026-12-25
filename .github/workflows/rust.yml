@@ -26,8 +26,10 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  # Clippy only type-checks, so it can check the Windows build from Linux, where
+  # it takes a third of the time. `llvm-rc` compiles the app's Windows resources.
   check:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -43,6 +45,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -53,8 +56,37 @@ jobs:
       - name: Format check
         run: cargo fmt --check
 
+      - name: Add llvm-rc to PATH
+        run: dirname "$(ls /usr/lib/llvm-*/bin/llvm-rc | tail -1)" >> "$GITHUB_PATH"
+
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # Unpacking the crates takes 12 s on D: and 32 s on C:.
+      CARGO_HOME: D:\cargo
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Unit tests
         run: cargo test --locked

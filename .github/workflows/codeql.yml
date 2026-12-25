@@ -53,7 +53,7 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
 
-  # The Rust scan indexes every dependency and takes 20 to 40 minutes, so it
+  # The Rust scan indexes every dependency and takes 10 to 15 minutes, so it
   # runs on main and on the schedule, not on pull requests.
   analyze-rust:
     name: Analyze (rust)
@@ -64,11 +64,45 @@ jobs:
       actions: read
       contents: read
       security-events: write
+    env:
+      CARGO_HOME: D:\cargo
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # `cargo metadata` also lists about 210 crates that are never compiled into
+      # Redline (GPU backends behind harper-core's optional features, with two more
+      # copies of the `windows` crate). CodeQL would index them all, so empty the
+      # ones that `cargo tree` does not know. Only downloaded crates are touched.
+      - name: Skip dependencies that are not in the build
+        shell: bash
+        working-directory: src-tauri
+        env:
+          TARGET: x86_64-pc-windows-msvc
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target "$TARGET"
+          cargo tree --locked --target "$TARGET" -e normal,build,dev --prefix none --no-dedupe \
+            | awk '{ print $1, substr($2, 2) }' | sort -u > "$RUNNER_TEMP/built"
+          cargo metadata --locked --format-version 1 --filter-platform "$TARGET" \
+            | jq -r '.packages[] | select(.source) | "\(.name) \(.version)\t\(.manifest_path)"' \
+            | tr -d '\r' | tr '\\' '/' > "$RUNNER_TEMP/listed"
+          while IFS=$'\t' read -r crate manifest; do
+            grep -qxF "$crate" "$RUNNER_TEMP/built" || echo "${manifest%/*}"
+          done < "$RUNNER_TEMP/listed" > "$RUNNER_TEMP/unused"
+          listed=$(wc -l < "$RUNNER_TEMP/listed")
+          unused=$(wc -l < "$RUNNER_TEMP/unused")
+          echo "Listed: $listed, to skip: $unused"
+          # About a third is normal. Far more means the two lists no longer match.
+          if [ $((unused * 2)) -gt "$listed" ]; then
+            echo "::error::More than half of the crates would be skipped. Nothing was changed."
+            exit 1
+          fi
+          while read -r dir; do
+            find "$dir" -name '*.rs' -exec truncate -s 0 {} +
+          done < "$RUNNER_TEMP/unused"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
@@ -81,3 +115,4 @@ jobs:
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: "/language:rust"
+          upload-database: false
