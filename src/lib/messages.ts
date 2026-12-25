@@ -48,7 +48,7 @@ export const PROVIDERS: readonly ProviderMeta[] = [
     keyLabel: "Anthropic API key",
     keyPlaceholder: "sk-ant-…",
     keysUrlTarget: "anthropic_keys",
-    defaultModel: "claude-haiku-4-5",
+    defaultModel: "claude-haiku-5-5",
     description: "Connect directly to api.anthropic.com using your own Anthropic key.",
   },
   {
@@ -58,7 +58,7 @@ export const PROVIDERS: readonly ProviderMeta[] = [
     keyLabel: "Google Gemini API key",
     keyPlaceholder: "AIza…",
     keysUrlTarget: "gemini_keys",
-    defaultModel: "gemini-2.5-flash-lite",
+    defaultModel: "gemini-3.5-flash-lite",
     description: "Connect directly to Google's Gemini API using your AI Studio key.",
   },
   {

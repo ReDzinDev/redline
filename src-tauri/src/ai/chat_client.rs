@@ -245,9 +245,12 @@ impl ChatClient {
                 "stream": true,
                 "max_tokens": req.max_tokens,
             });
-            if req.reasoning == ReasoningMode::Disabled {
-                // Sonnet 5.5's way to skip up-front thinking; it rejects "disabled".
-                body["thinking"] = json!({ "type": "between_tools" });
+            match req.reasoning {
+                ReasoningMode::Disabled => body["thinking"] = json!({ "type": "disabled" }),
+                ReasoningMode::BetweenTools => {
+                    body["thinking"] = json!({ "type": "between_tools" });
+                }
+                _ => {}
             }
             return body;
         }
@@ -278,7 +281,7 @@ impl ChatClient {
 
         if self.provider == ProviderKind::OpenRouter {
             match &req.reasoning {
-                ReasoningMode::Omit => {}
+                ReasoningMode::Omit | ReasoningMode::BetweenTools => {}
                 ReasoningMode::EffortNone => {
                     body.insert("reasoning".to_string(), json!({ "effort": "none" }));
                 }
@@ -783,6 +786,21 @@ mod tests {
                 "stream": true,
                 "max_tokens": 1024,
                 "thinking": { "type": "between_tools" },
+            })
+        );
+        assert_eq!(
+            body(
+                ChatClient::anthropic(key()).expect("anthropic client"),
+                ProviderKind::Anthropic,
+                "claude-haiku-5-5"
+            ),
+            json!({
+                "model": "claude-haiku-5-5",
+                "system": "sys",
+                "messages": [{ "role": "user", "content": "usr" }],
+                "stream": true,
+                "max_tokens": 1024,
+                "thinking": { "type": "disabled" },
             })
         );
         assert_eq!(

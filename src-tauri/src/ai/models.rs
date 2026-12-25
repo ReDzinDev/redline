@@ -15,6 +15,7 @@ pub enum ReasoningModeConst {
     Omit,
     EffortNone,
     Disabled,
+    BetweenTools,
 }
 
 impl ReasoningModeConst {
@@ -23,6 +24,7 @@ impl ReasoningModeConst {
             Self::Omit => ReasoningMode::Omit,
             Self::EffortNone => ReasoningMode::EffortNone,
             Self::Disabled => ReasoningMode::Disabled,
+            Self::BetweenTools => ReasoningMode::BetweenTools,
         }
     }
 }
@@ -82,11 +84,19 @@ pub const OPENAI_CURATED_MODELS: &[CuratedModel] = &[CuratedModel {
 
 pub const ANTHROPIC_CURATED_MODELS: &[CuratedModel] = &[
     CuratedModel {
+        id: "claude-haiku-5-5",
+        label: "Claude Haiku 5.5",
+        input_cost_per_million: 0.10,
+        output_cost_per_million: 0.50,
+        note: "Fast, low-cost direct Claude edits",
+        reasoning: ReasoningModeConst::Disabled,
+    },
+    CuratedModel {
         id: "claude-haiku-4-5",
         label: "Claude Haiku 4.5",
         input_cost_per_million: 1.00,
         output_cost_per_million: 5.00,
-        note: "Fast direct Claude model for crisp edits",
+        note: "Earlier fast direct Claude model",
         reasoning: ReasoningModeConst::Omit,
     },
     CuratedModel {
@@ -95,25 +105,25 @@ pub const ANTHROPIC_CURATED_MODELS: &[CuratedModel] = &[
         input_cost_per_million: 2.00,
         output_cost_per_million: 10.00,
         note: "Stronger tone and clarity control",
-        reasoning: ReasoningModeConst::Disabled,
+        reasoning: ReasoningModeConst::BetweenTools,
     },
 ];
 
 pub const GEMINI_CURATED_MODELS: &[CuratedModel] = &[
     CuratedModel {
-        id: "gemini-2.5-flash-lite",
-        label: "Gemini 2.5 Flash-Lite",
-        input_cost_per_million: 0.10,
-        output_cost_per_million: 0.40,
-        note: "Fastest low-cost direct Gemini tier",
-        reasoning: ReasoningModeConst::Omit,
-    },
-    CuratedModel {
         id: "gemini-3.5-flash-lite",
         label: "Gemini 3.5 Flash-Lite",
         input_cost_per_million: 0.30,
         output_cost_per_million: 2.50,
-        note: "Balanced direct Gemini tier",
+        note: "Fast direct Gemini edits",
+        reasoning: ReasoningModeConst::Omit,
+    },
+    CuratedModel {
+        id: "gemini-2.5-flash-lite",
+        label: "Gemini 2.5 Flash-Lite",
+        input_cost_per_million: 0.10,
+        output_cost_per_million: 0.40,
+        note: "Cheapest; needs earlier Gemini 2.5 use",
         reasoning: ReasoningModeConst::Omit,
     },
 ];

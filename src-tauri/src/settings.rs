@@ -475,6 +475,36 @@ mod tests {
     }
 
     #[test]
+    fn new_defaults_apply_only_where_no_model_is_saved() {
+        let dir = temp_dir("new-defaults");
+        let path = settings_path(&dir);
+        for (provider, saved, expected) in [
+            ("anthropic", None, "claude-haiku-5-5"),
+            ("gemini", None, "gemini-3.5-flash-lite"),
+            ("anthropic", Some("claude-haiku-4-5"), "claude-haiku-4-5"),
+            (
+                "gemini",
+                Some("gemini-2.5-flash-lite"),
+                "gemini-2.5-flash-lite",
+            ),
+        ] {
+            let saved_settings = Settings {
+                provider: provider.to_string(),
+                provider_models: saved
+                    .map(|model| (provider.to_string(), model.to_string()))
+                    .into_iter()
+                    .collect(),
+                ..Settings::default()
+            };
+            save_to_path(&path, &saved_settings).expect("save settings");
+            let loaded = load_from_path(&path).settings;
+            assert_eq!(loaded.active_model_id(), expected, "{provider}: {saved:?}");
+            assert_eq!(loaded.provider_models, saved_settings.provider_models);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn corrupt_json_renames_to_bad_and_falls_back() {
         let dir = temp_dir("corrupt");
         let path = settings_path(&dir);
