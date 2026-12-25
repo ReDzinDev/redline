@@ -12,12 +12,12 @@ import { formatApiError, MESSAGES } from "../lib/messages";
 
 interface WelcomeViewProps {
   status: AppStatusDto;
-  onComplete: (updates: { hasApiKey: boolean; autostartEnabled: boolean }) => void;
+  onComplete: (updates: { hasOpenRouterKey: boolean; autostartEnabled: boolean }) => void;
 }
 
 export function WelcomeView({ status, onComplete }: WelcomeViewProps) {
   const [keyInput, setKeyInput] = useState("");
-  const [hasKey, setHasKey] = useState(status.hasApiKey);
+  const [hasKey, setHasKey] = useState(status.providerKeyStatus.openrouter ?? false);
   const [autostart, setAutostart] = useState(status.autostartEnabled);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -79,7 +79,7 @@ export function WelcomeView({ status, onComplete }: WelcomeViewProps) {
         finalHasKey = true;
       }
       await completeWelcome();
-      onComplete({ hasApiKey: finalHasKey, autostartEnabled: autostart });
+      onComplete({ hasOpenRouterKey: finalHasKey, autostartEnabled: autostart });
     } catch (err: unknown) {
       const msg = isApiError(err) ? formatApiError(err).headline : String(err);
       setFeedback({ kind: "error", text: msg });
