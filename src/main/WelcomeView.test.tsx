@@ -66,4 +66,23 @@ describe("WelcomeView", () => {
     expect(mocks.completeWelcome).toHaveBeenCalledTimes(1);
     expect(onComplete).toHaveBeenCalledWith({ hasApiKey: true, autostartEnabled: false });
   });
+
+  it("tests the typed key with the provider shown, whatever provider is active", async () => {
+    mocks.testApiKey.mockResolvedValue({ label: null, limitRemaining: null });
+    render(
+      <WelcomeView
+        status={{ ...BASE_STATUS, activeProvider: "anthropic" }}
+        onComplete={() => {}}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("OpenRouter API key"), {
+      target: { value: "sk-or-v1-typed" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+
+    await waitFor(() =>
+      expect(mocks.testApiKey).toHaveBeenCalledWith("sk-or-v1-typed", "openrouter"),
+    );
+  });
 });

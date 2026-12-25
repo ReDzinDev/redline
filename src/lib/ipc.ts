@@ -242,13 +242,13 @@ export function deleteApiKey(provider?: ProviderKind): Promise<boolean> {
 }
 
 export function testApiKey(
-  key?: string,
-  provider?: ProviderKind,
+  key: string | undefined,
+  provider: ProviderKind,
   baseUrl?: string,
 ): Promise<KeyTestResultDto> {
   return invoke<KeyTestResultDto>("test_api_key", {
     key: key && key.trim().length > 0 ? key.trim() : null,
-    provider: provider ?? null,
+    provider,
     baseUrl: baseUrl && baseUrl.trim().length > 0 ? baseUrl.trim() : null,
   });
 }

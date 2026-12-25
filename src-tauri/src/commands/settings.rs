@@ -193,18 +193,16 @@ pub async fn test_api_key(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     key: Option<String>,
-    provider: Option<String>,
+    provider: String,
     base_url: Option<String>,
 ) -> Result<KeyTestResultDto, ApiErrorDto> {
     require_window(&window, WINDOW_MAIN)?;
-    let (target_provider, saved_local_url) = {
-        let guard = state.settings.lock_ok();
-        let p = provider
-            .as_deref()
-            .map(ProviderKind::parse)
-            .unwrap_or_else(|| guard.active_provider());
-        (p, guard.local_base_url(p).to_string())
-    };
+    let target_provider = ProviderKind::parse(&provider);
+    let saved_local_url = state
+        .settings
+        .lock_ok()
+        .local_base_url(target_provider)
+        .to_string();
 
     if target_provider.is_local() {
         let url_to_test = base_url
