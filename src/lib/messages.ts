@@ -38,7 +38,7 @@ export const PROVIDERS: readonly ProviderMeta[] = [
     keyLabel: "OpenAI API key",
     keyPlaceholder: "sk-…",
     keysUrlTarget: "openai_keys",
-    defaultModel: "gpt-4.1-mini",
+    defaultModel: "gpt-6-luna",
     description: "Connect directly to api.openai.com using your own OpenAI key.",
   },
   {

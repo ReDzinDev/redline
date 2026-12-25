@@ -71,32 +71,14 @@ pub const CURATED_MODELS: &[CuratedModel] = &[
     },
 ];
 
-pub const OPENAI_CURATED_MODELS: &[CuratedModel] = &[
-    CuratedModel {
-        id: "gpt-4.1-mini",
-        label: "GPT-4.1 mini",
-        input_cost_per_million: 0.40,
-        output_cost_per_million: 1.60,
-        note: "Fast, accurate direct OpenAI edits",
-        reasoning: ReasoningModeConst::Omit,
-    },
-    CuratedModel {
-        id: "gpt-4.1-nano",
-        label: "GPT-4.1 nano",
-        input_cost_per_million: 0.10,
-        output_cost_per_million: 0.40,
-        note: "Fastest low-cost OpenAI tier",
-        reasoning: ReasoningModeConst::Omit,
-    },
-    CuratedModel {
-        id: "gpt-4o-mini",
-        label: "GPT-4o mini",
-        input_cost_per_million: 0.15,
-        output_cost_per_million: 0.60,
-        note: "Reliable lightweight OpenAI tier",
-        reasoning: ReasoningModeConst::Omit,
-    },
-];
+pub const OPENAI_CURATED_MODELS: &[CuratedModel] = &[CuratedModel {
+    id: "gpt-6-luna",
+    label: "GPT-6 Luna",
+    input_cost_per_million: 0.10,
+    output_cost_per_million: 0.50,
+    note: "Fast, low-cost direct OpenAI edits",
+    reasoning: ReasoningModeConst::EffortNone,
+}];
 
 pub const ANTHROPIC_CURATED_MODELS: &[CuratedModel] = &[
     CuratedModel {
@@ -108,12 +90,12 @@ pub const ANTHROPIC_CURATED_MODELS: &[CuratedModel] = &[
         reasoning: ReasoningModeConst::Omit,
     },
     CuratedModel {
-        id: "claude-sonnet-4-5",
-        label: "Claude Sonnet 4.5",
-        input_cost_per_million: 3.00,
-        output_cost_per_million: 15.00,
+        id: "claude-sonnet-5-5",
+        label: "Claude Sonnet 5.5",
+        input_cost_per_million: 2.00,
+        output_cost_per_million: 10.00,
         note: "Stronger tone and clarity control",
-        reasoning: ReasoningModeConst::Omit,
+        reasoning: ReasoningModeConst::Disabled,
     },
 ];
 
@@ -127,14 +109,43 @@ pub const GEMINI_CURATED_MODELS: &[CuratedModel] = &[
         reasoning: ReasoningModeConst::Omit,
     },
     CuratedModel {
-        id: "gemini-2.5-flash",
-        label: "Gemini 2.5 Flash",
+        id: "gemini-3.5-flash-lite",
+        label: "Gemini 3.5 Flash-Lite",
         input_cost_per_million: 0.30,
         output_cost_per_million: 2.50,
         note: "Balanced direct Gemini tier",
         reasoning: ReasoningModeConst::Omit,
     },
 ];
+
+/// Models Redline used to offer that their provider has shut down or dated for shutdown, with the
+/// model that takes their place in saved settings.
+const RETIRED_MODELS: &[(ProviderKind, &str, &str)] = &[
+    (ProviderKind::OpenAi, "gpt-4.1-mini", "gpt-6-luna"),
+    (ProviderKind::OpenAi, "gpt-4.1-nano", "gpt-6-luna"),
+    (ProviderKind::OpenAi, "gpt-4o-mini", "gpt-6-luna"),
+    (
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-5",
+        "claude-sonnet-5-5",
+    ),
+    (
+        ProviderKind::Gemini,
+        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
+    ),
+];
+
+/// Returns the replacement for a retired direct-provider model, or `None` if it isn't retired.
+pub fn replacement_for_retired_model(
+    provider: ProviderKind,
+    model_id: &str,
+) -> Option<&'static str> {
+    RETIRED_MODELS
+        .iter()
+        .find(|(p, old, _)| *p == provider && *old == model_id)
+        .map(|(_, _, new)| *new)
+}
 
 fn map_curated(list: &[CuratedModel]) -> Vec<ModelOptionDto> {
     list.iter()
@@ -167,6 +178,14 @@ pub fn reasoning_mode_for_model(
         return curated.reasoning.to_mode();
     }
     custom_reasoning.cloned().unwrap_or(ReasoningMode::Omit)
+}
+
+/// Reasoning mode for a direct (non-OpenRouter) provider: known for curated models, else `Omit`.
+pub fn direct_reasoning_mode(provider: ProviderKind, model_id: &str) -> ReasoningMode {
+    curated_models_for_provider(provider)
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .map_or(ReasoningMode::Omit, |m| m.reasoning)
 }
 
 const EFFORT_RANK: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
@@ -242,6 +261,27 @@ mod tests {
         assert!(!curated_models_for_provider(ProviderKind::Gemini).is_empty());
         assert!(curated_models_for_provider(ProviderKind::Ollama).is_empty());
         assert!(curated_models_for_provider(ProviderKind::LmStudio).is_empty());
+    }
+
+    #[test]
+    fn retired_models_are_not_offered_and_their_replacements_are() {
+        for (provider, old, new) in RETIRED_MODELS {
+            let offered = curated_models_for_provider(*provider);
+            assert!(offered.iter().all(|m| m.id != *old), "{old} still offered");
+            assert!(offered.iter().any(|m| m.id == *new), "{new} not offered");
+            assert_ne!(provider.default_model(), *old);
+        }
+        for provider in [
+            ProviderKind::OpenAi,
+            ProviderKind::Anthropic,
+            ProviderKind::Gemini,
+        ] {
+            assert!(
+                curated_models_for_provider(provider)
+                    .iter()
+                    .any(|m| m.id == provider.default_model())
+            );
+        }
     }
 
     #[test]

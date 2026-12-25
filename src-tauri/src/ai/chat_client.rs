@@ -236,7 +236,7 @@ impl ChatClient {
     /// Deliberately omits `temperature` (unsupported by Haiku 5.5 and GPT-6 Luna).
     pub fn build_request_body(&self, req: &ChatRequest) -> Value {
         if self.wire_format == WireFormat::Anthropic {
-            return json!({
+            let mut body = json!({
                 "model": req.model,
                 "system": req.system,
                 "messages": [
@@ -245,19 +245,36 @@ impl ChatClient {
                 "stream": true,
                 "max_tokens": req.max_tokens,
             });
+            if req.reasoning == ReasoningMode::Disabled {
+                // Sonnet 5.5's way to skip up-front thinking; it rejects "disabled".
+                body["thinking"] = json!({ "type": "between_tools" });
+            }
+            return body;
         }
+
+        // OpenAI's own API replaced the `system` role and `max_tokens` on its reasoning models, some
+        // of which reject `max_tokens`. The other compatible servers keep both.
+        let (system_role, max_tokens_field) = if self.provider == ProviderKind::OpenAi {
+            ("developer", "max_completion_tokens")
+        } else {
+            ("system", "max_tokens")
+        };
 
         let mut body = Map::new();
         body.insert("model".to_string(), json!(req.model));
         body.insert(
             "messages".to_string(),
             json!([
-                { "role": "system", "content": req.system },
+                { "role": system_role, "content": req.system },
                 { "role": "user", "content": req.user }
             ]),
         );
         body.insert("stream".to_string(), json!(true));
-        body.insert("max_tokens".to_string(), json!(req.max_tokens));
+        body.insert(max_tokens_field.to_string(), json!(req.max_tokens));
+
+        if self.provider == ProviderKind::OpenAi && req.reasoning == ReasoningMode::EffortNone {
+            body.insert("reasoning_effort".to_string(), json!("none"));
+        }
 
         if self.provider == ProviderKind::OpenRouter {
             match &req.reasoning {
@@ -665,7 +682,7 @@ pub async fn validate_custom_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::models::{CURATED_MODELS, reasoning_mode_for_model};
+    use crate::ai::models::{CURATED_MODELS, direct_reasoning_mode, reasoning_mode_for_model};
     use crate::ai::prompts::{Action, build_prompt, postprocess_reply_lf};
     use crate::settings::{KEY_REJECTED_AFTER_SECS, KeyHealth};
 
@@ -721,6 +738,79 @@ mod tests {
         assert_eq!(body.get("stream"), Some(&json!(true)));
         assert!(body.get("reasoning").is_none());
         assert!(body.get("provider").is_none());
+    }
+
+    #[test]
+    fn direct_request_builders_send_exactly_the_fields_each_provider_accepts() {
+        let body = |client: ChatClient, provider: ProviderKind, model: &str| {
+            client.build_request_body(&ChatRequest {
+                model: model.to_string(),
+                system: "sys".to_string(),
+                user: "usr".to_string(),
+                max_tokens: 1024,
+                reasoning: direct_reasoning_mode(provider, model),
+            })
+        };
+        let key = || "test-key".to_string();
+
+        assert_eq!(
+            body(
+                ChatClient::openai(key()).expect("openai client"),
+                ProviderKind::OpenAi,
+                "gpt-6-luna"
+            ),
+            json!({
+                "model": "gpt-6-luna",
+                "messages": [
+                    { "role": "developer", "content": "sys" },
+                    { "role": "user", "content": "usr" }
+                ],
+                "stream": true,
+                "max_completion_tokens": 1024,
+                "reasoning_effort": "none",
+            })
+        );
+        assert_eq!(
+            body(
+                ChatClient::anthropic(key()).expect("anthropic client"),
+                ProviderKind::Anthropic,
+                "claude-sonnet-5-5"
+            ),
+            json!({
+                "model": "claude-sonnet-5-5",
+                "system": "sys",
+                "messages": [{ "role": "user", "content": "usr" }],
+                "stream": true,
+                "max_tokens": 1024,
+                "thinking": { "type": "between_tools" },
+            })
+        );
+        assert_eq!(
+            body(
+                ChatClient::gemini(key()).expect("gemini client"),
+                ProviderKind::Gemini,
+                "gemini-3.5-flash-lite"
+            ),
+            json!({
+                "model": "gemini-3.5-flash-lite",
+                "messages": [
+                    { "role": "system", "content": "sys" },
+                    { "role": "user", "content": "usr" }
+                ],
+                "stream": true,
+                "max_tokens": 1024,
+            })
+        );
+        // A model typed by hand gets no reasoning field, since Redline can't know what it accepts.
+        assert!(
+            body(
+                ChatClient::openai(key()).expect("openai client"),
+                ProviderKind::OpenAi,
+                "gpt-6.2-sol"
+            )
+            .get("reasoning_effort")
+            .is_none()
+        );
     }
 
     #[test]
