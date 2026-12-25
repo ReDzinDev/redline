@@ -543,6 +543,8 @@ export function PopupApp() {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (isEditableTarget(tagName, isContentEditable)) return;
       if (phase !== "ready") return;
+      // Holding a key repeats keydown: each repeat would start another paid rewrite.
+      if (e.repeat) return;
 
       if (subMode === "tone") {
         const matchedTone = MESSAGES.tones.find((t) => t.key === e.key);

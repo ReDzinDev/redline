@@ -120,6 +120,16 @@ describe("WriteTab component", () => {
     });
   });
 
+  it("starts one rewrite when Ctrl+1 is held down", () => {
+    render(<StatefulWriteTab initialText="Draft sentence." />);
+
+    fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+    for (let i = 0; i < 15; i++) {
+      fireEvent.keyDown(window, { key: "1", ctrlKey: true, repeat: true });
+    }
+    expect(mocks.rewriteText).toHaveBeenCalledTimes(1);
+  });
+
   it("labels the editor and clears stale lints when text is emptied or exceeds the editor limit", async () => {
     const tehLint = {
       id: "l1",

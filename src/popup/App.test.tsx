@@ -173,6 +173,19 @@ describe("PopupApp integration", () => {
     );
   });
 
+  it("starts one rewrite when an action key is held down", async () => {
+    render(<PopupApp />);
+    emitReady("Draft sentence.");
+
+    fireEvent.keyDown(window, { key: "1" });
+    for (let i = 0; i < 15; i++) fireEvent.keyDown(window, { key: "1", repeat: true });
+    expect(mocks.rewriteText).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyUp(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "1" });
+    expect(mocks.rewriteText).toHaveBeenCalledTimes(2);
+  });
+
   it("uses disclosure semantics for picker actions and labels the custom instruction input", async () => {
     render(<PopupApp />);
     emitReady("Draft sentence.");
