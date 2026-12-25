@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ai::models::replacement_for_retired_model;
 use crate::ai::provider::{AiError, ProviderKind, ReasoningMode};
 use crate::app_info::{
     CUSTOM_INSTRUCTION_MAX_CHARS, DEFAULT_HOTKEY, DEFAULT_LMSTUDIO_BASE_URL, DEFAULT_MODEL,
@@ -317,6 +318,13 @@ pub fn load_from_path(path: &Path) -> LoadedSettings {
         parsed.model = DEFAULT_MODEL.to_string();
     }
     parsed.provider = ProviderKind::parse(&parsed.provider).as_str().to_string();
+    for (provider, model) in &mut parsed.provider_models {
+        if let Some(new) =
+            replacement_for_retired_model(ProviderKind::parse(provider), model.trim())
+        {
+            *model = new.to_string();
+        }
+    }
     parsed.dialect = normalize_dialect(&parsed.dialect).to_string();
     parsed.theme = normalize_theme(&parsed.theme).to_string();
     if parsed.ollama_base_url.trim().is_empty() {
@@ -395,7 +403,7 @@ mod tests {
         let original = Settings {
             provider: "openai".to_string(),
             model: "openai/gpt-6-luna".to_string(),
-            provider_models: BTreeMap::from([("openai".to_string(), "gpt-4.1-mini".to_string())]),
+            provider_models: BTreeMap::from([("openai".to_string(), "gpt-6-luna".to_string())]),
             deny_data_collection: false,
             dialect: "british".to_string(),
             theme: "dark".to_string(),
@@ -430,6 +438,39 @@ mod tests {
         assert!(loaded.settings.deny_data_collection);
         assert!(loaded.settings.personal_dictionary.is_empty());
         assert!(loaded.settings.disabled_lint_rules.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaces_retired_models_and_keeps_every_other_choice() {
+        let dir = temp_dir("retired-models");
+        let path = settings_path(&dir);
+        for (provider, saved, expected) in [
+            ("openai", "gpt-4.1-mini", "gpt-6-luna"),
+            ("openai", "gpt-4.1-nano", "gpt-6-luna"),
+            ("openai", "gpt-4o-mini", "gpt-6-luna"),
+            ("openai", "gpt-6.1-terra", "gpt-6.1-terra"),
+            ("openai", "gpt-4.1-nano-2025-04-14", "gpt-6-luna"),
+            ("anthropic", "claude-sonnet-4-5", "claude-sonnet-5-5"),
+            (
+                "anthropic",
+                "claude-sonnet-4-5-20250929",
+                "claude-sonnet-5-5",
+            ),
+            ("anthropic", "claude-haiku-4-5", "claude-haiku-4-5"),
+            ("gemini", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            ("gemini", "gemini-2.5-flash-lite", "gemini-2.5-flash-lite"),
+            ("ollama", "gpt-4o-mini", "gpt-4o-mini"),
+        ] {
+            let saved_settings = Settings {
+                provider: provider.to_string(),
+                provider_models: BTreeMap::from([(provider.to_string(), saved.to_string())]),
+                ..Settings::default()
+            };
+            save_to_path(&path, &saved_settings).expect("save settings");
+            let loaded = load_from_path(&path).settings;
+            assert_eq!(loaded.active_model_id(), expected, "{provider}: {saved}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

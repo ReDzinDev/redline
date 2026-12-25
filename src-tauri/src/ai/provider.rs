@@ -89,7 +89,7 @@ impl ProviderKind {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::OpenRouter => DEFAULT_MODEL,
-            Self::OpenAi => "gpt-4.1-mini",
+            Self::OpenAi => "gpt-6-luna",
             Self::Anthropic => "claude-haiku-4-5",
             Self::Gemini => "gemini-2.5-flash-lite",
             Self::Ollama => "llama3.2",
@@ -98,7 +98,8 @@ impl ProviderKind {
     }
 }
 
-/// Controls how reasoning is disabled (or minimized when mandatory) in OpenRouter requests.
+/// Controls how reasoning is disabled (or minimized when mandatory). The JSON below is OpenRouter's;
+/// `ChatClient::build_request_body` has the direct OpenAI and Anthropic spellings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "effort", rename_all = "snake_case")]
 pub enum ReasoningMode {

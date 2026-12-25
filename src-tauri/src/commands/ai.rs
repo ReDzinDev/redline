@@ -5,9 +5,9 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::AppState;
 use crate::ai::chat_client::ChatClient;
-use crate::ai::models::reasoning_mode_for_model;
+use crate::ai::models::{direct_reasoning_mode, reasoning_mode_for_model};
 use crate::ai::prompts::{Action, build_prompt, postprocess_reply_lf, sanitize_output_text};
-use crate::ai::provider::{AiError, ChatRequest, Provider, ProviderKind, ReasoningMode};
+use crate::ai::provider::{AiError, ChatRequest, Provider, ProviderKind};
 use crate::app_info::{
     EDITOR_MAX_INPUT_CHARS, POPUP_MAX_INPUT_CHARS, WINDOW_POPUP, sanitize_log_value,
 };
@@ -109,7 +109,7 @@ pub async fn rewrite_text(
         let reasoning = if active_provider == ProviderKind::OpenRouter {
             reasoning_mode_for_model(&model, guard.custom_model_reasoning.as_ref())
         } else {
-            ReasoningMode::Omit
+            direct_reasoning_mode(active_provider, &model)
         };
         let local_url = guard.local_base_url(active_provider).to_string();
         (
