@@ -118,15 +118,31 @@ pub const GEMINI_CURATED_MODELS: &[CuratedModel] = &[
     },
 ];
 
-/// Models Redline used to offer that their provider has shut down or dated for shutdown, with the
-/// model that takes their place in saved settings.
+/// Models Redline used to offer that their provider has shut down or dated for shutdown, under
+/// their short and dated IDs, with the model that takes their place in saved settings.
 const RETIRED_MODELS: &[(ProviderKind, &str, &str)] = &[
     (ProviderKind::OpenAi, "gpt-4.1-mini", "gpt-6-luna"),
     (ProviderKind::OpenAi, "gpt-4.1-nano", "gpt-6-luna"),
     (ProviderKind::OpenAi, "gpt-4o-mini", "gpt-6-luna"),
     (
+        ProviderKind::OpenAi,
+        "gpt-4.1-mini-2025-04-14",
+        "gpt-6-luna",
+    ),
+    (
+        ProviderKind::OpenAi,
+        "gpt-4.1-nano-2025-04-14",
+        "gpt-6-luna",
+    ),
+    (ProviderKind::OpenAi, "gpt-4o-mini-2024-07-18", "gpt-6-luna"),
+    (
         ProviderKind::Anthropic,
         "claude-sonnet-4-5",
+        "claude-sonnet-5-5",
+    ),
+    (
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-5-20250929",
         "claude-sonnet-5-5",
     ),
     (
