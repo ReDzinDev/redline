@@ -174,7 +174,8 @@ export function PopupApp() {
 
       rewriteText(nextRequestId, currentText, req, (evt) => {
         if (evt.requestId !== aiRequestIdRef.current) return;
-        setResult((prev) => applyRewriteEvent(prev, evt));
+        const inputIsCurrentText = currentText === latestTextRef.current;
+        setResult((prev) => applyRewriteEvent(prev, evt, inputIsCurrentText));
         if (evt.event === "complete") {
           setLiveAnnouncement(MESSAGES.popup.resultReadyAnnouncement);
         }

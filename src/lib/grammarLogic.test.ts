@@ -7,6 +7,7 @@ import {
   popUndo,
   pushUndo,
   sliceVisibleCards,
+  undoLatestChange,
   type LintDto,
 } from "./grammarLogic";
 
@@ -116,6 +117,42 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
     const secondPop = popUndo(firstPop.nextStack);
     expect(secondPop.previousText).toBe("original");
     expect(popUndo(secondPop.nextStack).previousText).toBeNull();
+  });
+
+  it.each([
+    ["nothing typed", "I saw the cat.", "I saw teh cat."],
+    ["typed at the end", "I saw the cat. It ran.", "I saw teh cat. It ran."],
+    ["typed before the fix", "Today I saw the cat.", "Today I saw teh cat."],
+    ["typed right after the fixed word", "I saw the big cat.", "I saw teh big cat."],
+    ["other words deleted", "saw the cat.", "saw teh cat."],
+    ["everything deleted", "", "I saw teh cat."],
+  ])("undoes a fix and keeps later edits: %s", (_name, current, expected) => {
+    const changes = [{ before: "I saw teh cat.", after: "I saw the cat." }];
+    expect(undoLatestChange(changes, current)).toEqual({ text: expected, changes: [] });
+  });
+
+  it("undoes the parts of Fix all that were not edited since", () => {
+    const changes = [{ before: "Teh cat adn teh dog.", after: "The cat and the dog." }];
+    expect(undoLatestChange(changes, "The cat and their dog.")?.text).toBe(
+      "Teh cat adn their dog.",
+    );
+  });
+
+  it("leaves a fixed word the user has edited and undoes the change before it", () => {
+    const first = { before: "Teh cat recieve.", after: "The cat recieve." };
+    const second = { before: "The cat recieve.", after: "The cat receive." };
+    const undone = undoLatestChange([first, second], "The cat received.");
+    expect(undone).toEqual({ text: "Teh cat received.", changes: [second] });
+    expect(undoLatestChange([second], "The cat received.")).toBeNull();
+  });
+
+  it("undoes a rewrite too different to compare word by word and keeps typing around it", () => {
+    const words = (prefix: string) =>
+      Array.from({ length: 3000 }, (_, i) => `${prefix}${i}`).join(" ");
+    const changes = [{ before: words("a"), after: words("b") }];
+    expect(undoLatestChange(changes, `Hi. ${words("b")} Bye.`)?.text).toBe(
+      `Hi. ${words("a")} Bye.`,
+    );
   });
 
   it("drops stale out-of-order lint responses", () => {

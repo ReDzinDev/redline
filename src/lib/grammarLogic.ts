@@ -1,3 +1,5 @@
+import { diffWordsWithSpace } from "diff";
+
 /**
  * Pure grammar-fix logic (Apply guard, safe Fix all reverse order, Undo stack,
  * stale response filtering, underline segmentation). Tested with Vitest.
@@ -104,6 +106,91 @@ export function popUndo(stack: readonly string[]): {
   }
   const previousText = stack[stack.length - 1] ?? null;
   return { previousText, nextStack: stack.slice(0, -1) };
+}
+
+/** One change Undo can take back in the Write tab: a grammar fix or an accepted rewrite. */
+export interface TextChange {
+  before: string;
+  after: string;
+}
+
+/** Replaces `start..end` of the text it was made for with `text`. */
+interface TextEdit {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function editsBetween(from: string, to: string): TextEdit[] {
+  const parts = diffWordsWithSpace(from, to, { timeout: 250, maxEditLength: 4000 });
+  if (!parts) {
+    // Too different to compare word by word: one edit between the shared start and end.
+    const shorter = Math.min(from.length, to.length);
+    let start = 0;
+    while (start < shorter && from[start] === to[start]) start += 1;
+    let tail = 0;
+    while (tail < shorter - start && from.at(-1 - tail) === to.at(-1 - tail)) tail += 1;
+    return [{ start, end: from.length - tail, text: to.slice(start, to.length - tail) }];
+  }
+
+  const edits: TextEdit[] = [];
+  let position = 0;
+  let open: TextEdit | null = null;
+  for (const part of parts) {
+    if (!part.added && !part.removed) {
+      position += part.value.length;
+      open = null;
+      continue;
+    }
+    if (!open) {
+      open = { start: position, end: position, text: "" };
+      edits.push(open);
+    }
+    if (part.added) {
+      open.text += part.value;
+    } else {
+      position += part.value.length;
+      open.end = position;
+    }
+  }
+  return edits;
+}
+
+/**
+ * Takes `change` back out of `current` and keeps every edit made since. Where a later edit touched
+ * the changed words themselves, those words stay as the user left them.
+ */
+function revertChange(change: TextChange, current: string): string {
+  if (current === change.after || current.trim().length === 0) return change.before;
+
+  const later = editsBetween(change.after, current);
+  const reverts = editsBetween(change.after, change.before).filter(
+    (revert) => !later.some((edit) => edit.start < revert.end && revert.start < edit.end),
+  );
+  const edits = [...reverts, ...later].sort((a, b) => a.start - b.start || a.end - b.end);
+
+  let result = "";
+  let cursor = 0;
+  for (const edit of edits) {
+    result += change.after.slice(cursor, edit.start) + edit.text;
+    cursor = edit.end;
+  }
+  return result + change.after.slice(cursor);
+}
+
+/**
+ * Undoes the newest change that can still be taken back. Changes that can't be, because the user
+ * has since edited those words, stay in `changes`. Returns `null` when there is nothing to undo.
+ */
+export function undoLatestChange(
+  changes: readonly TextChange[],
+  current: string,
+): { text: string; changes: TextChange[] } | null {
+  for (let i = changes.length - 1; i >= 0; i -= 1) {
+    const text = revertChange(changes[i]!, current);
+    if (text !== current) return { text, changes: changes.filter((_, index) => index !== i) };
+  }
+  return null;
 }
 
 export function sliceVisibleCards(

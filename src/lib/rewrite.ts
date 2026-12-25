@@ -24,8 +24,16 @@ export function labelForAction(req: ActionRequestDto): string {
   return MESSAGES.actions.find((a) => a.kind === req.kind)?.label ?? req.kind;
 }
 
-/** Reduces one rewrite-stream event into the next result state (stream events are pre-filtered by requestId). */
-export function applyRewriteEvent(prev: ResultState, evt: RewriteStreamEvent): ResultState {
+/**
+ * Reduces one rewrite-stream event into the next result state (stream events are pre-filtered by requestId).
+ * `inputIsCurrentText` is false for a Refine of an earlier result: that result is not in the user's
+ * text yet, so it can still be placed even when the Refine changed nothing.
+ */
+export function applyRewriteEvent(
+  prev: ResultState,
+  evt: RewriteStreamEvent,
+  inputIsCurrentText: boolean,
+): ResultState {
   switch (evt.event) {
     case "delta":
       return { ...prev, text: prev.text + evt.text };
@@ -37,7 +45,7 @@ export function applyRewriteEvent(prev: ResultState, evt: RewriteStreamEvent): R
         modelUsed: evt.modelUsed,
         costUsd: evt.costUsd,
         elapsedMs: evt.elapsedMs,
-        unchanged: evt.unchanged,
+        unchanged: evt.unchanged && inputIsCurrentText,
       };
     case "cutOff":
       return {

@@ -120,6 +120,63 @@ describe("WriteTab component", () => {
     });
   });
 
+  it("keeps text typed after a fix when Undo takes the fix back", async () => {
+    mocks.lintText.mockImplementation((text: string, reqId: number) =>
+      Promise.resolve({
+        requestId: reqId,
+        english: true,
+        lints: text.startsWith("Teh")
+          ? [
+              {
+                id: "l1",
+                start: 0,
+                end: 3,
+                flagged: "Teh",
+                category: "spelling",
+                kind: "Spelling",
+                ruleName: "SpellCheck",
+                message: "Typo",
+                suggestions: [{ label: "The", replacement: "The" }],
+              },
+            ]
+          : [],
+      }),
+    );
+
+    render(<StatefulWriteTab initialText="Teh cat." />);
+    fireEvent.click(await screen.findByRole("button", { name: "The" }), { detail: 1 });
+    const editor = screen.getByLabelText("Write editor");
+    expect(editor).toHaveValue("The cat.");
+
+    fireEvent.change(editor, { target: { value: "The cat. It ran away." } });
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }), { detail: 1 });
+    expect(editor).toHaveValue("Teh cat. It ran away.");
+  });
+
+  it("still offers an improved text after a Refine that changes nothing", () => {
+    render(<StatefulWriteTab initialText="Draft sentence." />);
+    const complete = (requestId: number, unchanged: boolean) =>
+      act(() => {
+        mocks.streamHandler?.({
+          event: "complete",
+          requestId,
+          text: "Improved sentence.",
+          modelUsed: "gpt-6-luna",
+          costUsd: null,
+          elapsedMs: 120,
+          unchanged,
+        });
+      });
+
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    complete(1, false);
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    complete(2, true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence.");
+  });
+
   it("starts one rewrite when Ctrl+1 is held down", () => {
     render(<StatefulWriteTab initialText="Draft sentence." />);
 

@@ -6,11 +6,11 @@ import {
   applyAllFixes,
   applySingleFix,
   isLatestLintResponse,
-  popUndo,
-  pushUndo,
   sliceVisibleCards,
+  undoLatestChange,
   type LintDto,
   type SuggestionDto,
+  type TextChange,
 } from "../lib/grammarLogic";
 import {
   addDictionaryWord,
@@ -76,7 +76,7 @@ export function WriteTab({
   } | null>(null);
   const [lintFailedText, setLintFailedText] = useState<string | null>(null);
   const [ignoredIds, setIgnoredIds] = useState<Set<string>>(() => new Set());
-  const [undoStack, setUndoStack] = useState<string[]>([]);
+  const [undoStack, setUndoStack] = useState<TextChange[]>([]);
   const [subMode, setSubMode] = useState<"none" | "tone" | "custom">("none");
   const [customInput, setCustomInput] = useState("");
   const [activeAction, setActiveAction] = useState<ActionRequestDto | null>(null);
@@ -214,7 +214,8 @@ export function WriteTab({
 
       rewriteText(nextRequestId, currentText, req, (evt) => {
         if (evt.requestId !== aiReqIdRef.current) return;
-        setResult((prev) => applyRewriteEvent(prev, evt));
+        const inputIsCurrentText = currentText === latestTextRef.current;
+        setResult((prev) => applyRewriteEvent(prev, evt, inputIsCurrentText));
         if (evt.event === "complete") {
           setLiveAnnouncement(MESSAGES.popup.resultReadyAnnouncement);
         }
@@ -273,7 +274,7 @@ export function WriteTab({
     (lint: LintDto, suggestion: SuggestionDto) => {
       const nextText = applySingleFix(text, lint, suggestion);
       if (nextText === null || nextText === text) return;
-      setUndoStack((prev) => pushUndo(prev, text));
+      setUndoStack((prev) => [...prev, { before: text, after: nextText }]);
       onTextChange(nextText);
       if (result.status !== "idle") clearAiResult();
       textareaRef.current?.focus();
@@ -284,20 +285,20 @@ export function WriteTab({
   const handleFixAll = useCallback(() => {
     const { text: nextText, appliedCount } = applyAllFixes(text, effectiveLints, ignoredIds);
     if (appliedCount === 0 || nextText === text) return;
-    setUndoStack((prev) => pushUndo(prev, text));
+    setUndoStack((prev) => [...prev, { before: text, after: nextText }]);
     onTextChange(nextText);
     if (result.status !== "idle") clearAiResult();
     textareaRef.current?.focus();
   }, [clearAiResult, effectiveLints, ignoredIds, onTextChange, result.status, text]);
 
   const handleUndo = useCallback(() => {
-    const { previousText, nextStack } = popUndo(undoStack);
-    if (previousText === null) return;
-    setUndoStack(nextStack);
-    onTextChange(previousText);
+    const undone = undoLatestChange(undoStack, text);
+    if (undone === null) return;
+    setUndoStack(undone.changes);
+    onTextChange(undone.text);
     if (result.status !== "idle") clearAiResult();
     textareaRef.current?.focus();
-  }, [clearAiResult, onTextChange, result.status, undoStack]);
+  }, [clearAiResult, onTextChange, result.status, text, undoStack]);
 
   const handleAddToDictionary = useCallback(
     (word: string) => {
@@ -333,7 +334,7 @@ export function WriteTab({
 
   const handleUseResult = useCallback(
     (nextText: string) => {
-      setUndoStack((prev) => pushUndo(prev, text));
+      setUndoStack((prev) => [...prev, { before: text, after: nextText }]);
       recordHistoryEntry({
         action: result.actionLabel || "AI rewrite",
         sourceApp,

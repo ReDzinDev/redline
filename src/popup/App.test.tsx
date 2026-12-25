@@ -450,6 +450,39 @@ describe("PopupApp integration", () => {
     expect(mocks.acceptPopupResult).toHaveBeenCalledTimes(1);
   });
 
+  it("can still place an improved text after a Refine that changes nothing", async () => {
+    render(<PopupApp />);
+    emitReady("Original rough sentence.");
+    const complete = (unchanged: boolean) =>
+      act(() => {
+        mocks.streamHandler?.({
+          event: "complete",
+          requestId: mocks.lastRequestId,
+          text: "Improved polished sentence.",
+          modelUsed: "gpt-6-luna",
+          costUsd: null,
+          elapsedMs: 250,
+          unchanged,
+        });
+      });
+
+    fireEvent.keyDown(window, { key: "1" });
+    complete(false);
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    complete(true);
+
+    expect(screen.getByRole("button", { name: /Replace/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
+        7,
+        "Improved polished sentence.",
+        expect.objectContaining({ original: "Original rough sentence." }),
+      ),
+    );
+    expect(mocks.dismissPopup).not.toHaveBeenCalled();
+  });
+
   it("preserves Harper fixes on Enter even if a follow-up AI rewrite returns unchanged", async () => {
     mocks.lintText.mockImplementation((text: string, reqId: number) =>
       Promise.resolve({
