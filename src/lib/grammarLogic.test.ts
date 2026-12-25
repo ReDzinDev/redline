@@ -159,6 +159,26 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
     });
   });
 
+  it.each([
+    ["I really like it.", "I like it.", "I really like it."],
+    ["I really like it.", "I like it.", "I really like it. Truly."],
+    ["I saw the the cat.", "I saw the cat.", "I saw the the cat."],
+    ["Yes, I do.", "Yes I do.", "Yes, I do."],
+  ])("does not double words the user put back by hand: %s", (before, after, typed) => {
+    expect(undoLatestChange([{ before, after }], typed)).toEqual({ text: typed, changes: [] });
+  });
+
+  it("gives the user's set-aside version back whole after more typing", () => {
+    const once = undoLatestChange(
+      [{ before: "send it", after: "Please forward" }],
+      "Kindly deliver",
+    );
+    expect(once?.text).toBe("send it");
+    const twice = undoLatestChange(once!.changes, "post it");
+    expect(twice?.text).toBe("Kindly deliver");
+    expect(undoLatestChange(twice!.changes, twice!.text)?.text).toBe("post it");
+  });
+
   it("compares whole words in other alphabets", () => {
     const changes = [{ before: "Моя кошка любит рыбу", after: "Наша собака обожает мясо" }];
     expect(undoLatestChange(changes, "Наша собачка обожает мясо")?.text).toBe(

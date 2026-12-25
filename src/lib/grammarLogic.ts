@@ -112,6 +112,8 @@ export function popUndo(stack: readonly string[]): {
 export interface TextChange {
   before: string;
   after: string;
+  /** `before` is the user's own version, set aside by an Undo: it goes back whole or not at all. */
+  isUserVersion?: boolean;
 }
 
 /** Replaces `start..end` of the text it was made for with `text`. */
@@ -179,7 +181,8 @@ function applyEdits(text: string, edits: TextEdit[]): string {
 /**
  * Takes the newest change back out of `current` and keeps every edit made since. Changed words the
  * user has edited stay as the user left them. If that covers the whole change, its words do go
- * back, and the user's version is put on the stack so the next Undo returns it.
+ * back, and the user's version is put on the stack so the next Undo returns it. A change the user
+ * already took back by hand is skipped.
  */
 export function undoLatestChange(
   changes: readonly TextChange[],
@@ -193,17 +196,24 @@ export function undoLatestChange(
   }
 
   const later = editsBetween(change.after, current);
-  const reverts = editsBetween(change.after, change.before);
+  const reverts = editsBetween(change.after, change.before).filter(
+    (revert) =>
+      !later.some(
+        (edit) =>
+          edit.start === revert.start && edit.end === revert.end && edit.text.includes(revert.text),
+      ),
+  );
+  if (reverts.length === 0) {
+    return undoLatestChange(rest, current) ?? { text: current, changes: [] };
+  }
   const untouched = reverts.filter((revert) => !overlapsAny(revert, later));
-  if (untouched.length > 0) {
+  if (untouched.length === reverts.length || (untouched.length > 0 && !change.isUserVersion)) {
     return { text: applyEdits(change.after, [...untouched, ...later]), changes: rest };
   }
 
   const elsewhere = later.filter((edit) => !overlapsAny(edit, reverts));
   const text = applyEdits(change.after, [...reverts, ...elsewhere]);
-  // The user already changed those words back by hand: go on to the change before.
-  if (text === current) return undoLatestChange(rest, current);
-  return { text, changes: [...rest, { before: current, after: text }] };
+  return { text, changes: [...rest, { before: current, after: text, isUserVersion: true }] };
 }
 
 export function sliceVisibleCards(
