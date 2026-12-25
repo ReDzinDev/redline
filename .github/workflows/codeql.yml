@@ -89,13 +89,20 @@ jobs:
           cargo metadata --locked --format-version 1 --filter-platform "$TARGET" \
             | jq -r '.packages[] | select(.source) | "\(.name) \(.version)\t\(.manifest_path)"' \
             | tr -d '\r' | tr '\\' '/' > "$RUNNER_TEMP/listed"
-          skipped=0
           while IFS=$'\t' read -r crate manifest; do
-            grep -qxF "$crate" "$RUNNER_TEMP/built" && continue
-            find "${manifest%/*}" -name '*.rs' -exec truncate -s 0 {} +
-            skipped=$((skipped + 1))
-          done < "$RUNNER_TEMP/listed"
-          echo "Listed: $(wc -l < "$RUNNER_TEMP/listed"), skipped: $skipped"
+            grep -qxF "$crate" "$RUNNER_TEMP/built" || echo "${manifest%/*}"
+          done < "$RUNNER_TEMP/listed" > "$RUNNER_TEMP/unused"
+          listed=$(wc -l < "$RUNNER_TEMP/listed")
+          unused=$(wc -l < "$RUNNER_TEMP/unused")
+          echo "Listed: $listed, to skip: $unused"
+          # About a third is normal. Far more means the two lists no longer match.
+          if [ $((unused * 2)) -gt "$listed" ]; then
+            echo "::error::More than half of the crates would be skipped. Nothing was changed."
+            exit 1
+          fi
+          while read -r dir; do
+            find "$dir" -name '*.rs' -exec truncate -s 0 {} +
+          done < "$RUNNER_TEMP/unused"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
