@@ -168,6 +168,15 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
     expect(undoLatestChange([{ before, after }], typed)).toEqual({ text: typed, changes: [] });
   });
 
+  it.each([
+    ["I have a apple.", "I have an apple.", "I have that apple."],
+    ["Hello", "Hello!", "Hello."],
+  ])("still undoes %s after the fixed part was replaced", (before, after, typed) => {
+    const once = undoLatestChange([{ before, after }], typed);
+    expect(once?.text).toBe(before);
+    expect(undoLatestChange(once!.changes, once!.text)?.text).toBe(typed);
+  });
+
   it("gives the user's set-aside version back whole after more typing", () => {
     const once = undoLatestChange(
       [{ before: "send it", after: "Please forward" }],

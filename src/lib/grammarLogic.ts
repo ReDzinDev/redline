@@ -200,7 +200,11 @@ export function undoLatestChange(
     (revert) =>
       !later.some(
         (edit) =>
-          edit.start === revert.start && edit.end === revert.end && edit.text.includes(revert.text),
+          edit.start === revert.start &&
+          edit.end === revert.end &&
+          (revert.start === revert.end
+            ? edit.text.includes(revert.text)
+            : edit.text === revert.text),
       ),
   );
   if (reverts.length === 0) {
