@@ -8,7 +8,7 @@ edition = "2024"
 
 [lib]
 name = "redline_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.6", features = [] }
@@ -48,6 +48,13 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Dev and test builds: keep line numbers for this crate, skip the rest of the debug info to link faster.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 # Release profile: optimize size and runtime performance.
 # Intentionally NOT `panic = "abort"`: clipboard restore relies on Drop running.
