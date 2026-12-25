@@ -44,7 +44,7 @@ export function WelcomeView({ status, onComplete }: WelcomeViewProps) {
     setTesting(true);
     setFeedback(null);
     try {
-      const res = await testApiKey(keyInput);
+      const res = await testApiKey(keyInput, "openrouter");
       setFeedback({ kind: "info", text: MESSAGES.settings.formatKeyTestSuccess(res) });
     } catch (err: unknown) {
       const msg = isApiError(err) ? formatApiError(err).headline : String(err);
