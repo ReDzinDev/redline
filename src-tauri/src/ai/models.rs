@@ -1,6 +1,8 @@
 use crate::ai::provider::{ProviderKind, ReasoningMode};
 use crate::dto::ModelOptionDto;
 
+/// Every model listed must allow at least `prompts::LONG_MAX_TOKENS` output tokens; the lowest
+/// documented limit now is 64,000 (Claude Haiku 4.5).
 pub struct CuratedModel {
     pub id: &'static str,
     pub label: &'static str,
@@ -171,6 +173,12 @@ pub fn replacement_for_retired_model(
         .iter()
         .find(|(p, old, _)| *p == provider && *old == model_id)
         .map(|(_, _, new)| *new)
+}
+
+pub fn is_curated_model(provider: ProviderKind, model_id: &str) -> bool {
+    curated_models_for_provider(provider)
+        .iter()
+        .any(|m| m.id == model_id)
 }
 
 fn map_curated(list: &[CuratedModel]) -> Vec<ModelOptionDto> {

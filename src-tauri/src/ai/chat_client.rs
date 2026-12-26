@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::ai::prompts::STANDARD_MAX_TOKENS;
 use crate::ai::provider::{
     AiError, ChatRequest, Completion, Provider, ProviderKind, ReasoningMode, map_http_error,
 };
@@ -22,6 +23,8 @@ const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCAL_DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// Twice the time for up to twice the answer.
+const LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
 
 /// Waits before re-sending a request that OpenRouter answered with 401.
 /// OpenRouter intermittently answers 401 ("User not found.") for a valid key, so one 401 is
@@ -301,6 +304,15 @@ impl ChatClient {
         Value::Object(body)
     }
 
+    fn chat_request(&self, url: &str, body: &Value, max_tokens: u32) -> reqwest::RequestBuilder {
+        let mut builder = self.client.post(url).json(body);
+        // Only cloud models get here; requests to local servers have no total time limit.
+        if max_tokens > STANDARD_MAX_TOKENS {
+            builder = builder.timeout(LONG_REQUEST_TIMEOUT);
+        }
+        self.apply_auth_and_headers(builder)
+    }
+
     fn apply_auth_and_headers(
         &self,
         mut builder: reqwest::RequestBuilder,
@@ -390,8 +402,7 @@ impl Provider for ChatClient {
         let retry_401 = self.provider == ProviderKind::OpenRouter;
 
         let mut response = send_retrying_unauthorized(retry_401, || {
-            let builder = self.client.post(&url).json(&body);
-            self.apply_auth_and_headers(builder)
+            self.chat_request(&url, &body, req.max_tokens)
         })
         .await?;
 
@@ -1089,6 +1100,18 @@ mod tests {
         assert_eq!(completion.text, "Hi");
         assert_eq!(streamed, "Hi");
         assert_eq!(server.join().expect("server"), 2);
+    }
+
+    #[test]
+    fn a_longer_answer_gets_more_time() {
+        let timeout = |client: &ChatClient, max_tokens| {
+            let request = client.chat_request("https://example.invalid", &json!({}), max_tokens);
+            request.build().expect("request").timeout().copied()
+        };
+        let cloud = ChatClient::openai("key".to_string()).expect("client");
+        assert_eq!(timeout(&cloud, 16_384), Some(LONG_REQUEST_TIMEOUT));
+        // `None`: the shared client's 180 s apply.
+        assert_eq!(timeout(&cloud, 8192), None);
     }
 
     #[test]

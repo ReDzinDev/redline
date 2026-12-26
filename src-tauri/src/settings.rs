@@ -232,16 +232,24 @@ impl Settings {
             .truncate(MAX_RECENT_CUSTOM_INSTRUCTIONS);
     }
 
-    /// Adds a word to the personal dictionary (case-insensitive deduplication).
-    /// Returns `Ok(true)` if newly added, `Ok(false)` if already present.
+    /// Adds a word to the personal dictionary. If it is saved with other capitals, the lowercase
+    /// word replaces that entry: the grammar check accepts every spelling of a lowercase entry, but
+    /// only the exact spelling of any other. Returns `Ok(false)` if the word is already accepted.
     pub fn add_dictionary_word(&mut self, raw: &str) -> Result<bool, &'static str> {
-        let word = sanitize_dictionary_word(raw)?;
+        let mut word = sanitize_dictionary_word(raw)?;
+        let lowercase = word.to_lowercase();
         if self
             .personal_dictionary
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&word))
+            .any(|existing| *existing == word || *existing == lowercase)
         {
             return Ok(false);
+        }
+        let before = self.personal_dictionary.len();
+        self.personal_dictionary
+            .retain(|existing| existing.to_lowercase() != lowercase);
+        if self.personal_dictionary.len() != before {
+            word = lowercase;
         }
         if self.personal_dictionary.len() >= MAX_DICTIONARY_WORDS {
             return Err("Personal dictionary limit reached");
@@ -602,10 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_word_saved_with_other_capitals_makes_every_spelling_accepted() {
+        let mut s = Settings::default();
+        assert_eq!(s.add_dictionary_word("Redlinexyz"), Ok(true));
+        assert_eq!(s.add_dictionary_word("REDLINEXYZ"), Ok(true));
+        // One entry left, in lowercase.
+        assert_eq!(s.personal_dictionary, vec!["redlinexyz"]);
+        assert_eq!(s.add_dictionary_word("Redlinexyz"), Ok(false));
+
+        let engine =
+            crate::grammar::GrammarEngine::new("american", s.personal_dictionary, Vec::new());
+        for word in ["redlinexyz", "Redlinexyz", "REDLINEXYZ"] {
+            let lints = engine.lint(&format!("We ship {word} on Windows."), 1).lints;
+            assert!(!lints.iter().any(|lint| lint.flagged == word), "{word}");
+        }
+    }
+
+    #[test]
     fn personal_dictionary_and_rule_toggles_validate_and_deduplicate() {
         let mut s = Settings::default();
         assert_eq!(s.add_dictionary_word("Tauri"), Ok(true));
-        assert_eq!(s.add_dictionary_word("tauri"), Ok(false));
+        assert_eq!(s.add_dictionary_word("Tauri"), Ok(false));
         assert_eq!(s.add_dictionary_word("OpenRouter"), Ok(true));
         assert!(s.add_dictionary_word("two words").is_err());
         assert!(s.add_dictionary_word("12345").is_err());

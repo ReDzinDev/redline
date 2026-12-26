@@ -1,6 +1,9 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
+use crate::ai::models::is_curated_model;
+use crate::ai::provider::ProviderKind;
+
 /// Shared system prompt and all action instructions live in this single file.
 pub const SYSTEM_PROMPT: &str = "\
 You are a text-editing tool, not a chat assistant. You receive a task and the user's text inside \
@@ -80,6 +83,25 @@ pub struct BuiltPrompt {
     pub max_tokens: u32,
 }
 
+impl BuiltPrompt {
+    /// The answer limit for one model: `max_tokens`, or up to 16,384 when the text itself may need
+    /// more than 8192 tokens (at 2 bytes per token, a safe guess for every script). Not raised
+    /// without need, because OpenRouter refuses a request whose limit costs more than the credit
+    /// left. Not raised for models Redline doesn't list: a model with a lower limit of its own would
+    /// refuse the request instead of giving a cut answer.
+    pub fn max_tokens_for(&self, provider: ProviderKind, model_id: &str) -> u32 {
+        let needed = u32::try_from(self.normalized_input.len() / 2).unwrap_or(LONG_MAX_TOKENS);
+        if needed > STANDARD_MAX_TOKENS && is_curated_model(provider, model_id) {
+            needed.min(LONG_MAX_TOKENS)
+        } else {
+            self.max_tokens
+        }
+    }
+}
+
+pub const STANDARD_MAX_TOKENS: u32 = 8192;
+pub const LONG_MAX_TOKENS: u32 = 16_384;
+
 /// Line breaks other than `\n` and `\r`: Word's soft line break (Shift+Enter), its page break, and
 /// NEL. They are control characters, so stripping them would join the words around them.
 const SOFT_BREAKS: [char; 3] = ['\u{000B}', '\u{000C}', '\u{0085}'];
@@ -135,13 +157,15 @@ pub fn sanitize_output_text(raw: &str) -> String {
 
 /// Computes `max_tokens`: (UTF-8 bytes / 3) * 2, floor 1024, cap 8192. Bytes rather than characters,
 /// because scripts with about one token per character (Japanese, Korean, Thai) take 3 bytes each.
-/// Custom actions always receive the 8192 cap.
+/// Custom actions always receive the 8192 cap. `BuiltPrompt::max_tokens_for` can go beyond it.
 pub fn compute_max_tokens(normalized_input: &str, is_custom: bool) -> u32 {
     if is_custom {
-        return 8192;
+        return STANDARD_MAX_TOKENS;
     }
     let est = (normalized_input.len() / 3).saturating_mul(2);
-    u32::try_from(est).unwrap_or(8192).clamp(1024, 8192)
+    u32::try_from(est)
+        .unwrap_or(STANDARD_MAX_TOKENS)
+        .clamp(1024, STANDARD_MAX_TOKENS)
 }
 
 /// Chooses `<text>` unless the user's text contains `</text` or `<text` (case-insensitive),
@@ -302,6 +326,7 @@ fn strip_wrapping_double_quotes(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_info::DEFAULT_MODEL;
 
     #[test]
     fn swaps_tag_when_input_contains_closing_text_tag() {
@@ -337,6 +362,44 @@ mod tests {
         let huge = "a".repeat(30_000);
         assert_eq!(compute_max_tokens(&huge, false), 8192);
         assert_eq!(compute_max_tokens("short", true), 8192);
+    }
+
+    #[test]
+    fn only_long_texts_on_listed_models_get_a_longer_answer() {
+        let limit = |action: &Action, text: &str, provider, model| {
+            build_prompt(action, text).max_tokens_for(provider, model)
+        };
+        let custom = Action::Custom("Translate to French".to_string());
+        let router = ProviderKind::OpenRouter;
+        let long_english = "word ".repeat(8000);
+        let long_japanese = "日本語".repeat(3000);
+
+        for provider in ProviderKind::ALL.into_iter().filter(|p| !p.is_local()) {
+            let model = provider.default_model();
+            for action in [&Action::Improve, &custom] {
+                assert_eq!(limit(action, &long_english, provider, model), 16_384);
+                assert_eq!(limit(action, &long_japanese, provider, model), 13_500);
+            }
+        }
+
+        // Short texts, custom actions included, reserve no more credit than before.
+        assert_eq!(
+            limit(&Action::Improve, "short", router, DEFAULT_MODEL),
+            1024
+        );
+        assert_eq!(limit(&custom, "short", router, DEFAULT_MODEL), 8192);
+        let popup_text = "a".repeat(12_000);
+        assert_eq!(limit(&custom, &popup_text, router, DEFAULT_MODEL), 8192);
+
+        // The output limit of these models is unknown.
+        for (provider, model) in [
+            (router, "vendor/other-model"),
+            (ProviderKind::Anthropic, "claude-other"),
+            (ProviderKind::Ollama, "llama3.2"),
+            (ProviderKind::LmStudio, "local-model"),
+        ] {
+            assert_eq!(limit(&custom, &long_english, provider, model), 8192);
+        }
     }
 
     #[test]

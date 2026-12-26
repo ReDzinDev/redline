@@ -154,7 +154,7 @@ pub async fn rewrite_text(
         model: model_id.clone(),
         system: built.system.clone(),
         user: built.user.clone(),
-        max_tokens: built.max_tokens,
+        max_tokens: built.max_tokens_for(provider, &model_id),
         reasoning,
     };
 

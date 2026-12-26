@@ -52,9 +52,10 @@ const REGISTERED_FORMAT_START: u32 = 0xC000;
 /// Win32 `GMEM_INVALID_HANDLE` returned by `GlobalFlags` when a handle is not a valid `HGLOBAL`.
 const GMEM_INVALID_HANDLE: u32 = 0x8000;
 
-/// Fits a 4K screenshot (33 MB). Windows lists an image a second time in a format it converts
-/// itself; that copy may not fit, but Windows makes it again from the restored one.
-const MAX_SNAPSHOT_TOTAL_BYTES: usize = 50 * 1024 * 1024;
+/// Fits a 5K screenshot (59 MB) or two 4K screens (66 MB). Windows lists an image a second time in
+/// a format it converts itself; that copy may not fit, but Windows makes it again from the restored
+/// one.
+const MAX_SNAPSHOT_TOTAL_BYTES: usize = 150 * 1024 * 1024;
 const OPEN_CLIPBOARD_ATTEMPTS: usize = 10;
 const OPEN_CLIPBOARD_BACKOFF: Duration = Duration::from_millis(15);
 const DELAYED_RENDER_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -926,12 +927,12 @@ mod tests {
         assert_eq!(outcome, DelayedPasteOutcome::FocusLost);
         assert_eq!(clipboard_text().as_deref(), Some("copied by the user"));
 
-        // A 4K screenshot: 40-byte header and 3840 x 2160 pixels of 4 bytes.
-        let mut dib = vec![0x7Fu8; 40 + 3840 * 2160 * 4];
+        // A 5K screenshot: 40-byte header and 5120 x 2880 pixels of 4 bytes.
+        let mut dib = vec![0x7Fu8; 40 + 5120 * 2880 * 4];
         dib[..40].fill(0);
         dib[0] = 40;
-        dib[4..8].copy_from_slice(&3840i32.to_le_bytes());
-        dib[8..12].copy_from_slice(&2160i32.to_le_bytes());
+        dib[4..8].copy_from_slice(&5120i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2880i32.to_le_bytes());
         dib[12] = 1;
         dib[14] = 32;
         {
