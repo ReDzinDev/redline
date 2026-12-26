@@ -205,13 +205,13 @@ export function MainApp() {
     return (
       <WelcomeView
         status={status}
-        onComplete={({ hasApiKey, autostartEnabled }) => {
+        onComplete={({ hasOpenRouterKey, autostartEnabled }) => {
           setStatus({
             ...status,
-            hasApiKey,
+            hasApiKey: status.activeProvider === "openrouter" ? hasOpenRouterKey : status.hasApiKey,
             providerKeyStatus: {
               ...status.providerKeyStatus,
-              openrouter: hasApiKey,
+              openrouter: hasOpenRouterKey,
             },
             autostartEnabled,
             welcomeCompleted: true,

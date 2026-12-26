@@ -64,7 +64,28 @@ describe("WelcomeView", () => {
 
     await waitFor(() => expect(mocks.saveApiKey).toHaveBeenCalledWith("sk-or-v1-replacement"));
     expect(mocks.completeWelcome).toHaveBeenCalledTimes(1);
-    expect(onComplete).toHaveBeenCalledWith({ hasApiKey: true, autostartEnabled: false });
+    expect(onComplete).toHaveBeenCalledWith({ hasOpenRouterKey: true, autostartEnabled: false });
+  });
+
+  it("shows the OpenRouter key's status, not the active provider's", async () => {
+    const onComplete = vi.fn();
+    render(
+      <WelcomeView
+        status={{
+          ...BASE_STATUS,
+          hasApiKey: true,
+          activeProvider: "anthropic",
+          providerKeyStatus: { openrouter: false, anthropic: true },
+        }}
+        onComplete={onComplete}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Test" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(onComplete).toHaveBeenCalledWith({ hasOpenRouterKey: false, autostartEnabled: false }),
+    );
   });
 
   it("tests the typed key with the provider shown, whatever provider is active", async () => {
