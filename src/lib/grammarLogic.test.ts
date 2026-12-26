@@ -131,11 +131,34 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
     expect(undoLatestChange(changes, current)).toEqual({ text: expected, changes: [] });
   });
 
-  it("undoes the parts of Fix all that were not edited since", () => {
-    const changes = [{ before: "Teh cat adn teh dog.", after: "The cat and the dog." }];
-    expect(undoLatestChange(changes, "The cat and their dog.")?.text).toBe(
-      "Teh cat adn their dog.",
-    );
+  it.each([
+    ["Fix all", "Teh cat adn teh dog.", "The cat and the dog.", "The cat and their dog."],
+    [
+      "a rewrite",
+      "we need the report by friday because the client is waiting",
+      "Please send the report by Friday, as the client is waiting.",
+      "Kindly send the report by Friday, as the client is waiting.",
+    ],
+    [
+      "a rewrite in another alphabet",
+      "Моя кошка любит рыбу",
+      "Наша собака обожает мясо",
+      "Наша собачка обожает мясо",
+    ],
+  ])(
+    "undoes all of %s after an edit inside it, then returns the edit",
+    (_name, before, after, typed) => {
+      const once = undoLatestChange([{ before, after }], typed);
+      expect(once?.text).toBe(before);
+      expect(undoLatestChange(once!.changes, once!.text)).toEqual({ text: typed, changes: [] });
+    },
+  );
+
+  it("keeps a word the user typed earlier when a rewrite has moved it", () => {
+    const changes = [{ before: "tomorrow maybe", after: "maybe later" }];
+    const once = undoLatestChange(changes, "maybe");
+    expect(once?.text).toBe("tomorrow maybe");
+    expect(undoLatestChange(once!.changes, once!.text)?.text).toBe("maybe");
   });
 
   it("swaps a fixed word the user has edited and gives it back on the next Undo", () => {
@@ -189,10 +212,11 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
   });
 
   it("compares whole words in other alphabets", () => {
-    const changes = [{ before: "Моя кошка любит рыбу", after: "Наша собака обожает мясо" }];
-    expect(undoLatestChange(changes, "Наша собачка обожает мясо")?.text).toBe(
-      "Моя собачка любит рыбу",
-    );
+    const changes = [{ before: "Моя кошка любит рыбу", after: "Моя собака любит рыбу" }];
+    expect(undoLatestChange(changes, "Моя собака очень любит рыбу")).toEqual({
+      text: "Моя кошка очень любит рыбу",
+      changes: [],
+    });
   });
 
   it("undoes a long rewrite with an edit in the middle without losing either version", () => {

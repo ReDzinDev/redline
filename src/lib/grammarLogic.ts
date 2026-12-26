@@ -112,8 +112,6 @@ export function popUndo(stack: readonly string[]): {
 export interface TextChange {
   before: string;
   after: string;
-  /** `before` is the user's own version, set aside by an Undo: it goes back whole or not at all. */
-  isUserVersion?: boolean;
 }
 
 /** Replaces `start..end` of the text it was made for with `text`. */
@@ -179,10 +177,10 @@ function applyEdits(text: string, edits: TextEdit[]): string {
 }
 
 /**
- * Takes the newest change back out of `current` and keeps every edit made since. Changed words the
- * user has edited stay as the user left them. If that covers the whole change, its words do go
- * back, and the user's version is put on the stack so the next Undo returns it. A change the user
- * already took back by hand is skipped.
+ * Takes the newest change back out of `current` and keeps every edit made since. If the user has
+ * edited the changed words themselves, the whole change still goes back, and the user's version is
+ * put on the stack so the next Undo returns it. A change the user already took back by hand is
+ * skipped.
  */
 export function undoLatestChange(
   changes: readonly TextChange[],
@@ -210,14 +208,10 @@ export function undoLatestChange(
   if (reverts.length === 0) {
     return undoLatestChange(rest, current) ?? { text: current, changes: [] };
   }
-  const untouched = reverts.filter((revert) => !overlapsAny(revert, later));
-  if (untouched.length === reverts.length || (untouched.length > 0 && !change.isUserVersion)) {
-    return { text: applyEdits(change.after, [...untouched, ...later]), changes: rest };
-  }
-
   const elsewhere = later.filter((edit) => !overlapsAny(edit, reverts));
   const text = applyEdits(change.after, [...reverts, ...elsewhere]);
-  return { text, changes: [...rest, { before: current, after: text, isUserVersion: true }] };
+  if (elsewhere.length === later.length) return { text, changes: rest };
+  return { text, changes: [...rest, { before: current, after: text }] };
 }
 
 export function sliceVisibleCards(

@@ -29,7 +29,7 @@ import {
 } from "../lib/ipc";
 import { MESSAGES } from "../lib/messages";
 import { formatSourceAppLabel, isEditableTarget } from "../lib/popupLogic";
-import { INITIAL_RESULT, applyRewriteEvent, labelForAction } from "../lib/rewrite";
+import { INITIAL_RESULT, applyRewriteEvent, labelForAction, startRun } from "../lib/rewrite";
 import { useCopiedFlag } from "../lib/useCopiedFlag";
 
 const EDITOR_MAX_CHARS = 40_000;
@@ -84,8 +84,7 @@ export function WriteTab({
   const [result, setResult] = useState<ResultState>(INITIAL_RESULT);
   const [showDiff, setShowDiff] = useState(false);
   const [editingResult, setEditingResult] = useState(false);
-  const [copiedFlag, markCopied, resetCopied] = useCopiedFlag();
-  const copied = copiedFlag === true;
+  const [copiedText, markCopied, resetCopied] = useCopiedFlag<string>();
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -206,11 +205,7 @@ export function WriteTab({
       setEditingResult(false);
       resetCopied();
       setLiveAnnouncement("");
-      setResult({
-        ...INITIAL_RESULT,
-        status: "streaming",
-        actionLabel,
-      });
+      setResult((prev) => startRun(prev, actionLabel));
 
       rewriteText(nextRequestId, currentText, req, (evt) => {
         if (evt.requestId !== aiReqIdRef.current) return;
@@ -221,11 +216,17 @@ export function WriteTab({
         }
       }).catch((err: unknown) => {
         if (nextRequestId !== aiReqIdRef.current) return;
-        setResult((prev) => ({ ...prev, status: "error", error: toApiError(err) }));
+        const evt = { event: "error", requestId: nextRequestId, error: toApiError(err) } as const;
+        setResult((prev) => applyRewriteEvent(prev, evt, false));
       });
     },
     [resetCopied],
   );
+
+  const handleStop = useCallback(() => {
+    clearAiResult();
+    if (result.earlier !== null) setResult(result.earlier);
+  }, [clearAiResult, result.earlier]);
 
   const handleSelectAction = useCallback(
     (kind: ActionKind) => {
@@ -377,7 +378,7 @@ export function WriteTab({
         }
         if (result.status === "streaming") {
           e.preventDefault();
-          clearAiResult();
+          handleStop();
           return;
         }
         return;
@@ -420,6 +421,7 @@ export function WriteTab({
     handleFixAll,
     handleSelectAction,
     handleSelectTone,
+    handleStop,
     result.status,
     subMode,
   ]);
@@ -518,24 +520,26 @@ export function WriteTab({
         result={result}
         originalText={text}
         showDiff={showDiff}
-        copied={copied}
+        copiedText={copiedText}
         editing={editingResult}
         onToggleDiff={() => setShowDiff((prev) => !prev)}
         onToggleEdit={() => {
           setShowDiff(false);
           setEditingResult((prev) => !prev);
         }}
-        onEditResultText={(next) =>
-          setResult((prev) => ({ ...prev, text: next, unchanged: next === text }))
-        }
-        onStop={clearAiResult}
+        onEditResultText={(next) => {
+          // Retry of a failed Refine must work on the edited text, not bring back the one before it.
+          if (lastRewriteInput === result.text) setLastRewriteInput(next);
+          setResult((prev) => ({ ...prev, text: next, unchanged: next === text }));
+        }}
+        onStop={handleStop}
         onRefine={handleRefine}
         onRetry={() => {
           if (activeAction) runAction(lastRewriteInput || text, activeAction);
         }}
         onCopy={(val) => {
           copyToClipboard(val)
-            .then(() => markCopied(true))
+            .then(() => markCopied(val))
             .catch(() => {});
         }}
         onOpenSettings={onOpenSettings}

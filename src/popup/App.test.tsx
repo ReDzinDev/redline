@@ -483,6 +483,46 @@ describe("PopupApp integration", () => {
     expect(mocks.dismissPopup).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["fails", { event: "error", error: { code: "ai_network" } }, /Can't reach the AI provider/],
+    ["is cut off", { event: "cutOff", partialText: "Impr", detail: null }, /was cut off/],
+    ["is stopped", null, null],
+  ])("can still place the improved text after a Refine that %s", async (_name, end, message) => {
+    render(<PopupApp />);
+    emitReady("Original rough sentence.");
+    const emit = (evt: object) =>
+      act(() => {
+        mocks.streamHandler?.({ requestId: mocks.lastRequestId, ...evt } as RewriteStreamEvent);
+      });
+
+    fireEvent.keyDown(window, { key: "1" });
+    emit({
+      event: "complete",
+      text: "Improved polished sentence.",
+      modelUsed: "gpt-6-luna",
+      costUsd: null,
+      elapsedMs: 250,
+      unchanged: false,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    emit({ event: "delta", text: "Impr" });
+    if (end) emit(end);
+    else fireEvent.keyDown(window, { key: "Escape" });
+
+    if (message) expect(screen.getByRole("alert")).toHaveTextContent(message);
+    else expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Replace/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
+        7,
+        "Improved polished sentence.",
+        expect.objectContaining({ action: "Improve", original: "Original rough sentence." }),
+      ),
+    );
+    expect(mocks.dismissPopup).not.toHaveBeenCalled();
+  });
+
   it("preserves Harper fixes on Enter even if a follow-up AI rewrite returns unchanged", async () => {
     mocks.lintText.mockImplementation((text: string, reqId: number) =>
       Promise.resolve({

@@ -51,7 +51,7 @@ import {
   resolveEnterAction,
   shouldIgnoreGlobalEnter,
 } from "../lib/popupLogic";
-import { INITIAL_RESULT, applyRewriteEvent, labelForAction } from "../lib/rewrite";
+import { INITIAL_RESULT, applyRewriteEvent, labelForAction, startRun } from "../lib/rewrite";
 import { applyTheme } from "../lib/theme";
 import { useCopiedFlag } from "../lib/useCopiedFlag";
 
@@ -69,8 +69,7 @@ export function PopupApp() {
   const [result, setResult] = useState<ResultState>(INITIAL_RESULT);
   const [showDiff, setShowDiff] = useState(false);
   const [editingResult, setEditingResult] = useState(false);
-  const [copiedFlag, markCopied, resetCopied] = useCopiedFlag();
-  const copied = copiedFlag === true;
+  const [copiedText, markCopied, resetCopied] = useCopiedFlag<string>();
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const [fallbackNotice, setFallbackNotice] = useState<{
     kind: "info" | "error";
@@ -166,11 +165,7 @@ export function PopupApp() {
       resetCopied();
       setLiveAnnouncement("");
       setLintsExpandedDuringResult(false);
-      setResult({
-        ...INITIAL_RESULT,
-        status: "streaming",
-        actionLabel,
-      });
+      setResult((prev) => startRun(prev, actionLabel));
 
       rewriteText(nextRequestId, currentText, req, (evt) => {
         if (evt.requestId !== aiRequestIdRef.current) return;
@@ -181,7 +176,8 @@ export function PopupApp() {
         }
       }).catch((err: unknown) => {
         if (nextRequestId !== aiRequestIdRef.current) return;
-        setResult((prev) => ({ ...prev, status: "error", error: toApiError(err) }));
+        const evt = { event: "error", requestId: nextRequestId, error: toApiError(err) } as const;
+        setResult((prev) => applyRewriteEvent(prev, evt, false));
       });
     },
     [resetCopied],
@@ -350,6 +346,11 @@ export function PopupApp() {
     [runLint],
   );
 
+  const handleStop = useCallback(() => {
+    clearAiResult();
+    if (result.earlier !== null) setResult(result.earlier);
+  }, [clearAiResult, result.earlier]);
+
   const handleSelectAction = useCallback(
     (kind: ActionKind) => {
       if (phase !== "ready") return;
@@ -400,13 +401,15 @@ export function PopupApp() {
 
   const handleEditResultText = useCallback(
     (next: string) => {
+      // Retry of a failed Refine must work on the edited text, not bring back the one before it.
+      if (lastRewriteInput === result.text) setLastRewriteInput(next);
       setResult((prev) => ({
         ...prev,
         text: next,
         unchanged: next === initialText,
       }));
     },
-    [initialText],
+    [initialText, lastRewriteInput, result.text],
   );
 
   const handleAcceptText = useCallback(
@@ -448,7 +451,7 @@ export function PopupApp() {
     async (value: string) => {
       try {
         await copyToClipboard(value);
-        markCopied(true);
+        markCopied(value);
       } catch {
         // Ignore copy failure.
       }
@@ -473,7 +476,7 @@ export function PopupApp() {
           return;
         }
         if (result.status === "streaming") {
-          clearAiResult();
+          handleStop();
           return;
         }
         cancelRewrite().catch(() => {});
@@ -585,6 +588,7 @@ export function PopupApp() {
     handleFixAll,
     handleSelectAction,
     handleSelectTone,
+    handleStop,
     handleUndo,
     harperFixesApplied,
     initialText,
@@ -789,7 +793,7 @@ export function PopupApp() {
             result={result}
             originalText={initialText}
             showDiff={showDiff}
-            copied={copied}
+            copiedText={copiedText}
             editing={editingResult}
             onToggleDiff={() => setShowDiff((prev) => !prev)}
             onToggleEdit={() => {
@@ -797,7 +801,7 @@ export function PopupApp() {
               setEditingResult((prev) => !prev);
             }}
             onEditResultText={handleEditResultText}
-            onStop={clearAiResult}
+            onStop={handleStop}
             onRefine={handleRefine}
             onRetry={() => {
               if (activeAction) runAction(lastRewriteInput || text, activeAction);

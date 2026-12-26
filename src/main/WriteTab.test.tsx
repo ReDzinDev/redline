@@ -177,6 +177,45 @@ describe("WriteTab component", () => {
     expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence.");
   });
 
+  it("keeps the improved text and its edits through failed Refines and Retry", async () => {
+    render(<StatefulWriteTab initialText="Draft sentence." />);
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: 1,
+        text: "Improved sentence.",
+        modelUsed: "gpt-6-luna",
+        costUsd: null,
+        elapsedMs: 120,
+        unchanged: false,
+      });
+    });
+
+    // The provider refuses the request before any text arrives, and the retry is cut off.
+    mocks.rewriteText.mockRejectedValueOnce({ code: "ai_network" });
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Can't reach the AI provider");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }), { detail: 1 });
+    fireEvent.change(screen.getByLabelText("Edit AI result"), {
+      target: { value: "Improved sentence, by me." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }), { detail: 1 });
+    expect(mocks.rewriteText).toHaveBeenLastCalledWith(
+      3,
+      "Improved sentence, by me.",
+      { kind: "shorten" },
+      expect.any(Function),
+    );
+    act(() => {
+      mocks.streamHandler?.({ event: "cutOff", requestId: 3, partialText: "Impr", detail: null });
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("The result was cut off.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence, by me.");
+  });
+
   it("starts one rewrite when Ctrl+1 is held down", () => {
     render(<StatefulWriteTab initialText="Draft sentence." />);
 

@@ -13,6 +13,8 @@ export const INITIAL_RESULT: ResultState = {
   unchanged: false,
   error: null,
   cutOffDetail: null,
+  earlier: null,
+  failedRun: null,
 };
 
 export function labelForAction(req: ActionRequestDto): string {
@@ -25,6 +27,23 @@ export function labelForAction(req: ActionRequestDto): string {
 }
 
 /**
+ * The state a new run starts from. It holds on to an improved text that is not in the user's text
+ * yet, so a run that fails, is cut off or is stopped does not take that text away.
+ */
+export function startRun(prev: ResultState, actionLabel: string): ResultState {
+  const placeable =
+    prev.status === "complete" && !prev.unchanged && prev.text.trim().length > 0
+      ? { ...prev, failedRun: null }
+      : prev.earlier;
+  return { ...INITIAL_RESULT, status: "streaming", actionLabel, earlier: placeable };
+}
+
+function failRun(failed: ResultState): ResultState {
+  if (failed.earlier === null) return failed;
+  return { ...failed.earlier, failedRun: { ...failed, earlier: null } };
+}
+
+/**
  * Reduces one rewrite-stream event into the next result state (stream events are pre-filtered by requestId).
  * `inputIsCurrentText` is false for a Refine of an earlier result: that result is not in the user's
  * text yet, so it can still be placed even when the Refine changed nothing.
@@ -34,6 +53,8 @@ export function applyRewriteEvent(
   evt: RewriteStreamEvent,
   inputIsCurrentText: boolean,
 ): ResultState {
+  // A run ends once: an error reported twice must not drop the text the first one brought back.
+  if (prev.status !== "streaming") return prev;
   switch (evt.event) {
     case "delta":
       return { ...prev, text: prev.text + evt.text };
@@ -46,16 +67,17 @@ export function applyRewriteEvent(
         costUsd: evt.costUsd,
         elapsedMs: evt.elapsedMs,
         unchanged: evt.unchanged && inputIsCurrentText,
+        earlier: null,
       };
     case "cutOff":
-      return {
+      return failRun({
         ...prev,
         status: "cut_off",
         partialText: evt.partialText,
         cutOffDetail: evt.detail,
-      };
+      });
     case "error":
-      return { ...prev, status: "error", error: evt.error };
+      return failRun({ ...prev, status: "error", error: evt.error });
   }
 }
 
