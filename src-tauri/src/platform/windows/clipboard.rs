@@ -20,8 +20,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_MESSAGE, InSendMessage, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
-    PeekMessageW, QS_ALLINPUT, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
+    GetWindowLongPtrW, HWND_MESSAGE, InSendMessage, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS,
     WM_RENDERFORMAT, WNDCLASSW,
 };
@@ -741,6 +741,10 @@ pub fn paste_with_delayed_rendering(
     let target_still_fg =
         !was_cancelled && focus::is_foreground_target(expected_target.0, expected_target.1);
     if was_cancelled || !target_still_fg {
+        // Answer an app that reads or replaces the clipboard right now. It waits for this thread
+        // with the clipboard open, so the restore could not open it.
+        let mut msg = MSG::default();
+        let _ = unsafe { PeekMessageW(&mut msg, Some(msg_hwnd), 0, 0, PM_NOREMOVE) };
         // Read the sequence only now: closing the clipboard changed it once more, when Windows added
         // the formats it converts itself.
         let restored = match clipboard_sequence_if_owned_by(msg_hwnd) {
@@ -769,8 +773,10 @@ pub fn paste_with_delayed_rendering(
     let hard_deadline = start + DELAYED_RENDER_TIMEOUT;
     let mut grace_deadline: Option<Instant> = None;
 
+    // Cancelling does not end this wait: Ctrl+V is already sent, and a target that handles it after
+    // the restore would paste the old clipboard over the user's selection.
     while Instant::now() < hard_deadline {
-        if state.ownership_lost.get() || cancelled.load(Ordering::SeqCst) {
+        if state.ownership_lost.get() {
             break;
         }
 
@@ -783,7 +789,7 @@ pub fn paste_with_delayed_rendering(
             }
         }
 
-        if state.ownership_lost.get() || cancelled.load(Ordering::SeqCst) {
+        if state.ownership_lost.get() {
             break;
         }
 

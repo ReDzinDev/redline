@@ -98,6 +98,10 @@ pub async fn rewrite_text(
 
     let (provider, model_id, reasoning, deny_data_collection, require_zdr, local_base_url) = {
         let mut guard = state.settings.lock_ok();
+        if guard.file_unreadable {
+            // The defaults could send the text to a provider the user has not chosen.
+            return Err(ApiErrorDto::new("settings_unreadable", None));
+        }
         if let Action::Custom(ref instruction) = parsed_action {
             guard.push_recent_custom_instruction(instruction);
             if let Err(err) = settings::save_to_path(&state.settings_path, &guard) {

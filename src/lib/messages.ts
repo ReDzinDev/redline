@@ -293,7 +293,7 @@ export const MESSAGES = {
     settingsRecovered:
       "Your previous settings file couldn't be read, so defaults were restored (backup saved as settings.bad.json).",
     settingsUnreadable:
-      "Another program is using your settings file, so Redline couldn't read it. Defaults are in use and changes won't be saved. Your file is untouched: restart Redline to load it.",
+      "Another program is using your settings file, so Redline couldn't read it. Defaults are in use, AI actions are off and changes won't be saved. Your file is untouched: restart Redline to load it.",
     historyRecovered:
       "Your previous history file couldn't be read, so a fresh list was started (backup saved as history.bad.json).",
     aiSectionTitle: "AI",
@@ -473,6 +473,10 @@ const API_ERROR_COPY: Record<string, ApiErrorCopy> = {
   secret_store_error: {
     headline: "Windows Credential Manager returned an error.",
     nextStep: "settings",
+  },
+  settings_unreadable: {
+    headline: "Redline couldn't read your settings, so AI actions are off. Restart Redline.",
+    nextStep: "none",
   },
   settings_save_failed: { headline: "Couldn't save settings.", nextStep: "none" },
   autostart_error: {

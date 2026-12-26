@@ -110,6 +110,7 @@ describe("formatApiError", () => {
       "invalid_dictionary_word",
       "invalid_lint_rule",
       "secret_store_error",
+      "settings_unreadable",
       "settings_save_failed",
       "autostart_error",
       "history_error",
