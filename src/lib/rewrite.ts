@@ -13,6 +13,8 @@ export const INITIAL_RESULT: ResultState = {
   unchanged: false,
   error: null,
   cutOffDetail: null,
+  earlier: null,
+  failedRun: null,
 };
 
 export function labelForAction(req: ActionRequestDto): string {
@@ -24,8 +26,47 @@ export function labelForAction(req: ActionRequestDto): string {
   return MESSAGES.actions.find((a) => a.kind === req.kind)?.label ?? req.kind;
 }
 
-/** Reduces one rewrite-stream event into the next result state (stream events are pre-filtered by requestId). */
-export function applyRewriteEvent(prev: ResultState, evt: RewriteStreamEvent): ResultState {
+/**
+ * The state a new run starts from. It holds on to an improved text that is not in the user's text
+ * yet, so a run that fails, is cut off or is stopped does not take that text away.
+ */
+export function startRun(prev: ResultState, actionLabel: string): ResultState {
+  const placeable =
+    prev.status === "complete" && !prev.unchanged && prev.text.trim().length > 0
+      ? { ...prev, failedRun: null }
+      : prev.earlier;
+  return { ...INITIAL_RESULT, status: "streaming", actionLabel, earlier: placeable };
+}
+
+/** The state after Stop. The run may have ended just before, so a text already there stays. */
+export function stopRun(prev: ResultState): ResultState {
+  if (prev.status === "complete") return { ...prev, failedRun: null };
+  return prev.earlier ?? INITIAL_RESULT;
+}
+
+function failRun(failed: ResultState): ResultState {
+  if (failed.earlier === null) return failed;
+  return { ...failed.earlier, failedRun: { ...failed, earlier: null } };
+}
+
+/** Compares like the backend's `unchanged` check: AI results use LF, captured text may use CRLF. */
+export function isSameText(a: string, b: string): boolean {
+  const toLf = (text: string) => text.replace(/\r\n/g, "\n");
+  return toLf(a) === toLf(b);
+}
+
+/**
+ * Reduces one rewrite-stream event into the next result state (stream events are pre-filtered by requestId).
+ * `inputIsCurrentText` is false for a Refine of an earlier result: that result is not in the user's
+ * text yet, so it can still be placed even when the Refine changed nothing.
+ */
+export function applyRewriteEvent(
+  prev: ResultState,
+  evt: RewriteStreamEvent,
+  inputIsCurrentText: boolean,
+): ResultState {
+  // A run ends once: an error reported twice must not drop the text the first one brought back.
+  if (prev.status !== "streaming") return prev;
   switch (evt.event) {
     case "delta":
       return { ...prev, text: prev.text + evt.text };
@@ -37,17 +78,18 @@ export function applyRewriteEvent(prev: ResultState, evt: RewriteStreamEvent): R
         modelUsed: evt.modelUsed,
         costUsd: evt.costUsd,
         elapsedMs: evt.elapsedMs,
-        unchanged: evt.unchanged,
+        unchanged: evt.unchanged && inputIsCurrentText,
+        earlier: null,
       };
     case "cutOff":
-      return {
+      return failRun({
         ...prev,
         status: "cut_off",
         partialText: evt.partialText,
         cutOffDetail: evt.detail,
-      };
+      });
     case "error":
-      return { ...prev, status: "error", error: evt.error };
+      return failRun({ ...prev, status: "error", error: evt.error });
   }
 }
 

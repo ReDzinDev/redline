@@ -120,6 +120,126 @@ describe("WriteTab component", () => {
     });
   });
 
+  it("keeps text typed after a fix when Undo takes the fix back", async () => {
+    mocks.lintText.mockImplementation((text: string, reqId: number) =>
+      Promise.resolve({
+        requestId: reqId,
+        english: true,
+        lints: text.startsWith("Teh")
+          ? [
+              {
+                id: "l1",
+                start: 0,
+                end: 3,
+                flagged: "Teh",
+                category: "spelling",
+                kind: "Spelling",
+                ruleName: "SpellCheck",
+                message: "Typo",
+                suggestions: [{ label: "The", replacement: "The" }],
+              },
+            ]
+          : [],
+      }),
+    );
+
+    render(<StatefulWriteTab initialText="Teh cat." />);
+    fireEvent.click(await screen.findByRole("button", { name: "The" }), { detail: 1 });
+    const editor = screen.getByLabelText("Write editor");
+    expect(editor).toHaveValue("The cat.");
+
+    fireEvent.change(editor, { target: { value: "The cat. It ran away." } });
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }), { detail: 1 });
+    expect(editor).toHaveValue("Teh cat. It ran away.");
+  });
+
+  it("still offers an improved text after a Refine that changes nothing", () => {
+    render(<StatefulWriteTab initialText="Draft sentence." />);
+    const complete = (requestId: number, unchanged: boolean) =>
+      act(() => {
+        mocks.streamHandler?.({
+          event: "complete",
+          requestId,
+          text: "Improved sentence.",
+          modelUsed: "gpt-6-luna",
+          costUsd: null,
+          elapsedMs: 120,
+          unchanged,
+        });
+      });
+
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    complete(1, false);
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    complete(2, true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence.");
+  });
+
+  it("keeps the improved text and its edits through failed Refines and Retry", async () => {
+    render(<StatefulWriteTab initialText="Draft sentence." />);
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: 1,
+        text: "Improved sentence.",
+        modelUsed: "gpt-6-luna",
+        costUsd: null,
+        elapsedMs: 120,
+        unchanged: false,
+      });
+    });
+
+    // The provider refuses the request before any text arrives, and the retry is cut off.
+    mocks.rewriteText.mockRejectedValueOnce({ code: "ai_network" });
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Can't reach the AI provider");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }), { detail: 1 });
+    fireEvent.change(screen.getByLabelText("Edit AI result"), {
+      target: { value: "Improved sentence, by me." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }), { detail: 1 });
+    expect(mocks.rewriteText).toHaveBeenLastCalledWith(
+      3,
+      "Improved sentence, by me.",
+      { kind: "shorten" },
+      expect.any(Function),
+    );
+    act(() => {
+      mocks.streamHandler?.({ event: "cutOff", requestId: 3, partialText: "Impr", detail: null });
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("The result was cut off.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence, by me.");
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Draft sentence.");
+  });
+
+  it("returns to the improved text when a second Refine is stopped", () => {
+    render(<StatefulWriteTab initialText="Draft sentence." />);
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: 1,
+        text: "Improved sentence.",
+        modelUsed: "gpt-6-luna",
+        costUsd: null,
+        elapsedMs: 120,
+        unchanged: false,
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    fireEvent.keyDown(window, { key: "2", ctrlKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }), { detail: 1 });
+
+    fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence.");
+  });
+
   it("starts one rewrite when Ctrl+1 is held down", () => {
     render(<StatefulWriteTab initialText="Draft sentence." />);
 

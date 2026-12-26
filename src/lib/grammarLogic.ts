@@ -1,3 +1,5 @@
+import { diffArrays } from "diff";
+
 /**
  * Pure grammar-fix logic (Apply guard, safe Fix all reverse order, Undo stack,
  * stale response filtering, underline segmentation). Tested with Vitest.
@@ -104,6 +106,119 @@ export function popUndo(stack: readonly string[]): {
   }
   const previousText = stack[stack.length - 1] ?? null;
   return { previousText, nextStack: stack.slice(0, -1) };
+}
+
+/** One change Undo can take back in the Write tab: a grammar fix or an accepted rewrite. */
+export interface TextChange {
+  before: string;
+  after: string;
+}
+
+/** Replaces `start..end` of the text it was made for with `text`. */
+interface TextEdit {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function splitWords(text: string): string[] {
+  const words = new Intl.Segmenter(undefined, { granularity: "word" });
+  return Array.from(words.segment(text), (word) => word.segment);
+}
+
+/** True when `text` contains all of `part` as whole words: "upon" does not contain "on". */
+function containsWords(text: string, part: string): boolean {
+  const words = splitWords(text);
+  const wanted = splitWords(part);
+  return words.some((_, i) => wanted.every((word, j) => words[i + j] === word));
+}
+
+function editsBetween(from: string, to: string): TextEdit[] {
+  const parts = diffArrays(splitWords(from), splitWords(to), { timeout: 250 });
+  if (!parts) {
+    // Too different to compare word by word: one edit between the shared start and end.
+    const shorter = Math.min(from.length, to.length);
+    let start = 0;
+    while (start < shorter && from[start] === to[start]) start += 1;
+    let tail = 0;
+    while (tail < shorter - start && from.at(-1 - tail) === to.at(-1 - tail)) tail += 1;
+    return [{ start, end: from.length - tail, text: to.slice(start, to.length - tail) }];
+  }
+
+  const edits: TextEdit[] = [];
+  let position = 0;
+  let open: TextEdit | null = null;
+  for (const part of parts) {
+    const value = part.value.join("");
+    if (!part.added && !part.removed) {
+      position += value.length;
+      open = null;
+      continue;
+    }
+    if (!open) {
+      open = { start: position, end: position, text: "" };
+      edits.push(open);
+    }
+    if (part.added) {
+      open.text += value;
+    } else {
+      position += value.length;
+      open.end = position;
+    }
+  }
+  return edits;
+}
+
+function overlapsAny(edit: TextEdit, others: TextEdit[]): boolean {
+  return others.some((other) => other.start < edit.end && edit.start < other.end);
+}
+
+function applyEdits(text: string, edits: TextEdit[]): string {
+  let result = "";
+  let cursor = 0;
+  for (const edit of [...edits].sort((a, b) => a.start - b.start || a.end - b.end)) {
+    result += text.slice(cursor, edit.start) + edit.text;
+    cursor = edit.end;
+  }
+  return result + text.slice(cursor);
+}
+
+/**
+ * Takes the newest change back out of `current` and keeps every edit made since. If the user has
+ * edited the changed words themselves, the whole change still goes back, and the user's version is
+ * put on the stack so the next Undo returns it. A change the user already took back by hand is
+ * skipped.
+ */
+export function undoLatestChange(
+  changes: readonly TextChange[],
+  current: string,
+): { text: string; changes: TextChange[] } | null {
+  const change = changes.at(-1);
+  if (!change) return null;
+  const rest = changes.slice(0, -1);
+  if (current === change.after || current.trim().length === 0) {
+    return { text: change.before, changes: rest };
+  }
+
+  const later = editsBetween(change.after, current);
+  const reverts = editsBetween(change.after, change.before).filter(
+    (revert) =>
+      !later.some(
+        (edit) =>
+          edit.start === revert.start &&
+          edit.end === revert.end &&
+          (revert.start === revert.end
+            ? containsWords(edit.text, revert.text)
+            : edit.text === revert.text),
+      ),
+  );
+  if (reverts.length === 0) {
+    return undoLatestChange(rest, current) ?? { text: current, changes: [] };
+  }
+  const elsewhere = later.filter((edit) => !overlapsAny(edit, reverts));
+  const text = applyEdits(change.after, [...reverts, ...elsewhere]);
+  if (elsewhere.length === later.length) return { text, changes: rest };
+  return { text, changes: [...rest, { before: current, after: text }] };
 }
 
 export function sliceVisibleCards(

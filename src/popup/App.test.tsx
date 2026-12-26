@@ -450,6 +450,111 @@ describe("PopupApp integration", () => {
     expect(mocks.acceptPopupResult).toHaveBeenCalledTimes(1);
   });
 
+  it("can still place an improved text after a Refine that changes nothing", async () => {
+    render(<PopupApp />);
+    emitReady("Original rough sentence.");
+    const complete = (unchanged: boolean) =>
+      act(() => {
+        mocks.streamHandler?.({
+          event: "complete",
+          requestId: mocks.lastRequestId,
+          text: "Improved polished sentence.",
+          modelUsed: "gpt-6-luna",
+          costUsd: null,
+          elapsedMs: 250,
+          unchanged,
+        });
+      });
+
+    fireEvent.keyDown(window, { key: "1" });
+    complete(false);
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    complete(true);
+
+    expect(screen.getByRole("button", { name: /Replace/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
+        7,
+        "Improved polished sentence.",
+        expect.objectContaining({ original: "Original rough sentence." }),
+      ),
+    );
+    expect(mocks.dismissPopup).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["fails", { event: "error", error: { code: "ai_network" } }, /Can't reach the AI provider/],
+    ["is cut off", { event: "cutOff", partialText: "Impr", detail: null }, /was cut off/],
+    ["is stopped", null, null],
+    ["fails just as it is stopped", { event: "error", error: { code: "ai_network" } }, null],
+  ])("can still place the improved text after a Refine that %s", async (_name, end, message) => {
+    render(<PopupApp />);
+    emitReady("Original rough sentence.");
+    const emit = (evt: object) =>
+      act(() => {
+        mocks.streamHandler?.({ requestId: mocks.lastRequestId, ...evt } as RewriteStreamEvent);
+      });
+
+    fireEvent.keyDown(window, { key: "1" });
+    emit({
+      event: "complete",
+      text: "Improved polished sentence.",
+      modelUsed: "gpt-6-luna",
+      costUsd: null,
+      elapsedMs: 250,
+      unchanged: false,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    emit({ event: "delta", text: "Impr" });
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    expect(mocks.openInEditor).toHaveBeenLastCalledWith("Improved polished sentence.");
+    act(() => {
+      if (end) emit(end);
+      if (!message) fireEvent.keyDown(window, { key: "Escape" });
+    });
+
+    if (message) expect(screen.getByRole("alert")).toHaveTextContent(message);
+    else expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Replace/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Enter", repeat: true });
+    expect(mocks.acceptPopupResult).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
+        7,
+        "Improved polished sentence.",
+        expect.objectContaining({ action: "Improve", original: "Original rough sentence." }),
+      ),
+    );
+    expect(mocks.dismissPopup).not.toHaveBeenCalled();
+  });
+
+  it("offers nothing to place when neither run changed a text with Windows line endings", () => {
+    render(<PopupApp />);
+    emitReady("First line.\r\nSecond line.");
+    const completeUnchanged = () =>
+      act(() => {
+        mocks.streamHandler?.({
+          event: "complete",
+          requestId: mocks.lastRequestId,
+          text: "First line.\nSecond line.",
+          modelUsed: "gpt-6-luna",
+          costUsd: null,
+          elapsedMs: 250,
+          unchanged: true,
+        });
+      });
+
+    fireEvent.keyDown(window, { key: "1" });
+    completeUnchanged();
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    completeUnchanged();
+
+    expect(screen.getByText("No changes")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Replace/i })).not.toBeInTheDocument();
+  });
+
   it("preserves Harper fixes on Enter even if a follow-up AI rewrite returns unchanged", async () => {
     mocks.lintText.mockImplementation((text: string, reqId: number) =>
       Promise.resolve({

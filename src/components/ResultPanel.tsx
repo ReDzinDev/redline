@@ -15,13 +15,17 @@ export interface ResultState {
   unchanged: boolean;
   error: ApiErrorDto | null;
   cutOffDetail: string | null;
+  /** While a run streams: the improved text to return to if it fails, is cut off or is stopped. */
+  earlier: ResultState | null;
+  /** With a returned improved text: the run that failed or was cut off after it. */
+  failedRun: ResultState | null;
 }
 
 interface ResultPanelProps {
   result: ResultState;
   originalText: string;
   showDiff: boolean;
-  copied: boolean;
+  copiedText: string | null;
   editing?: boolean;
   onToggleDiff: () => void;
   onToggleEdit?: () => void;
@@ -36,11 +40,20 @@ interface ResultPanelProps {
   onPasteResult?: () => void;
 }
 
-export function ResultPanel({
+export function ResultPanel(props: ResultPanelProps) {
+  return (
+    <>
+      {props.result.failedRun && <RunPanel {...props} result={props.result.failedRun} />}
+      <RunPanel {...props} />
+    </>
+  );
+}
+
+function RunPanel({
   result,
   originalText,
   showDiff,
-  copied,
+  copiedText,
   editing = false,
   onToggleDiff,
   onToggleEdit,
@@ -149,7 +162,7 @@ export function ResultPanel({
                 }}
                 className="rounded-md border border-line-strong bg-canvas px-2 py-0.5 text-xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
               >
-                {copied ? MESSAGES.popup.copied : MESSAGES.popup.copy}
+                {copiedText === result.partialText ? MESSAGES.popup.copied : MESSAGES.popup.copy}
               </button>
             )}
           </div>
@@ -250,7 +263,7 @@ export function ResultPanel({
                     }}
                     className="rounded-sm border border-line-strong bg-canvas px-2 py-0.5 text-2xs font-medium text-ink hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent"
                   >
-                    {copied ? MESSAGES.popup.copied : MESSAGES.popup.copy}
+                    {copiedText === result.text ? MESSAGES.popup.copied : MESSAGES.popup.copy}
                   </button>
                   {onPasteResult && !result.unchanged && (
                     <button
