@@ -214,6 +214,30 @@ describe("WriteTab component", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
     expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence, by me.");
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Draft sentence.");
+  });
+
+  it("returns to the improved text when a second Refine is stopped", () => {
+    render(<StatefulWriteTab initialText="Draft sentence." />);
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+    act(() => {
+      mocks.streamHandler?.({
+        event: "complete",
+        requestId: 1,
+        text: "Improved sentence.",
+        modelUsed: "gpt-6-luna",
+        costUsd: null,
+        elapsedMs: 120,
+        unchanged: false,
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    fireEvent.keyDown(window, { key: "2", ctrlKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }), { detail: 1 });
+
+    fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
+    expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence.");
   });
 
   it("starts one rewrite when Ctrl+1 is held down", () => {

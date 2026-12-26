@@ -43,6 +43,12 @@ function failRun(failed: ResultState): ResultState {
   return { ...failed.earlier, failedRun: { ...failed, earlier: null } };
 }
 
+/** Compares like the backend's `unchanged` check: AI results use LF, captured text may use CRLF. */
+export function isSameText(a: string, b: string): boolean {
+  const toLf = (text: string) => text.replace(/\r\n/g, "\n");
+  return toLf(a) === toLf(b);
+}
+
 /**
  * Reduces one rewrite-stream event into the next result state (stream events are pre-filtered by requestId).
  * `inputIsCurrentText` is false for a Refine of an earlier result: that result is not in the user's

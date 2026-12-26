@@ -126,6 +126,13 @@ function splitWords(text: string): string[] {
   return Array.from(words.segment(text), (word) => word.segment);
 }
 
+/** True when `text` contains all of `part` as whole words: "upon" does not contain "on". */
+function containsWords(text: string, part: string): boolean {
+  const words = splitWords(text);
+  const wanted = splitWords(part);
+  return words.some((_, i) => wanted.every((word, j) => words[i + j] === word));
+}
+
 function editsBetween(from: string, to: string): TextEdit[] {
   const parts = diffArrays(splitWords(from), splitWords(to), { timeout: 250 });
   if (!parts) {
@@ -201,7 +208,7 @@ export function undoLatestChange(
           edit.start === revert.start &&
           edit.end === revert.end &&
           (revert.start === revert.end
-            ? edit.text.includes(revert.text)
+            ? containsWords(edit.text, revert.text)
             : edit.text === revert.text),
       ),
   );

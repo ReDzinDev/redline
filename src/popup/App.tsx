@@ -51,7 +51,13 @@ import {
   resolveEnterAction,
   shouldIgnoreGlobalEnter,
 } from "../lib/popupLogic";
-import { INITIAL_RESULT, applyRewriteEvent, labelForAction, startRun } from "../lib/rewrite";
+import {
+  INITIAL_RESULT,
+  applyRewriteEvent,
+  isSameText,
+  labelForAction,
+  startRun,
+} from "../lib/rewrite";
 import { applyTheme } from "../lib/theme";
 import { useCopiedFlag } from "../lib/useCopiedFlag";
 
@@ -140,17 +146,22 @@ export function PopupApp() {
       });
   }, []);
 
-  const clearAiResult = useCallback(() => {
-    aiRequestIdRef.current += 1;
-    cancelRewrite().catch(() => {});
-    setActiveAction(null);
-    setLastRewriteInput("");
-    setResult(INITIAL_RESULT);
-    setShowDiff(false);
-    setEditingResult(false);
-    resetCopied();
-    setLiveAnnouncement("");
-  }, [resetCopied]);
+  const endRun = useCallback(
+    (nextResult: (prev: ResultState) => ResultState) => {
+      aiRequestIdRef.current += 1;
+      cancelRewrite().catch(() => {});
+      setActiveAction(null);
+      setLastRewriteInput("");
+      setResult(nextResult);
+      setShowDiff(false);
+      setEditingResult(false);
+      resetCopied();
+      setLiveAnnouncement("");
+    },
+    [resetCopied],
+  );
+  const clearAiResult = useCallback(() => endRun(() => INITIAL_RESULT), [endRun]);
+  const handleStop = useCallback(() => endRun((prev) => prev.earlier ?? INITIAL_RESULT), [endRun]);
 
   const runAction = useCallback(
     (currentText: string, req: ActionRequestDto) => {
@@ -169,7 +180,7 @@ export function PopupApp() {
 
       rewriteText(nextRequestId, currentText, req, (evt) => {
         if (evt.requestId !== aiRequestIdRef.current) return;
-        const inputIsCurrentText = currentText === latestTextRef.current;
+        const inputIsCurrentText = isSameText(currentText, latestTextRef.current);
         setResult((prev) => applyRewriteEvent(prev, evt, inputIsCurrentText));
         if (evt.event === "complete") {
           setLiveAnnouncement(MESSAGES.popup.resultReadyAnnouncement);
@@ -346,11 +357,6 @@ export function PopupApp() {
     [runLint],
   );
 
-  const handleStop = useCallback(() => {
-    clearAiResult();
-    if (result.earlier !== null) setResult(result.earlier);
-  }, [clearAiResult, result.earlier]);
-
   const handleSelectAction = useCallback(
     (kind: ActionKind) => {
       if (phase !== "ready") return;
@@ -490,7 +496,7 @@ export function PopupApp() {
           phase === "ready"
             ? result.status === "complete" && !result.unchanged && result.text.length > 0
               ? result.text
-              : text
+              : (result.earlier?.text ?? text)
             : undefined;
         openInEditor(editorText).catch(() => {});
         return;
@@ -512,6 +518,8 @@ export function PopupApp() {
         if (shouldIgnoreGlobalEnter(tagName, isContentEditable, e.isComposing)) {
           return;
         }
+        // Enter held on a Refine or Retry button that a quick failure removed must not paste.
+        if (e.repeat) return;
         const action =
           fallbackNoticeKindRef.current === "info"
             ? "close"
@@ -595,6 +603,7 @@ export function PopupApp() {
     phase,
     result.actionLabel,
     result.costUsd,
+    result.earlier,
     result.modelUsed,
     result.status,
     result.text,
@@ -804,7 +813,7 @@ export function PopupApp() {
             onStop={handleStop}
             onRefine={handleRefine}
             onRetry={() => {
-              if (activeAction) runAction(lastRewriteInput || text, activeAction);
+              if (activeAction) runAction(lastRewriteInput, activeAction);
             }}
             onCopy={(val) => {
               void handleCopy(val);

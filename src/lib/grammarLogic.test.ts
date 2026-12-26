@@ -154,6 +154,11 @@ describe("undo stack, stale lint responses, card cap, and segmentation", () => {
     },
   );
 
+  it("does not take a longer word for one the user put back", () => {
+    const changes = [{ before: "Here on Monday.", after: "Here Monday." }];
+    expect(undoLatestChange(changes, "Here upon Monday.")?.text).toMatch(/\bon\b/);
+  });
+
   it("keeps a word the user typed earlier when a rewrite has moved it", () => {
     const changes = [{ before: "tomorrow maybe", after: "maybe later" }];
     const once = undoLatestChange(changes, "maybe");

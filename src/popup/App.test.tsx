@@ -506,12 +506,16 @@ describe("PopupApp integration", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
     emit({ event: "delta", text: "Impr" });
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    expect(mocks.openInEditor).toHaveBeenLastCalledWith("Improved polished sentence.");
     if (end) emit(end);
     else fireEvent.keyDown(window, { key: "Escape" });
 
     if (message) expect(screen.getByRole("alert")).toHaveTextContent(message);
     else expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Replace/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Enter", repeat: true });
+    expect(mocks.acceptPopupResult).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { key: "Enter" });
     await waitFor(() =>
       expect(mocks.acceptPopupResult).toHaveBeenCalledWith(
@@ -521,6 +525,31 @@ describe("PopupApp integration", () => {
       ),
     );
     expect(mocks.dismissPopup).not.toHaveBeenCalled();
+  });
+
+  it("offers nothing to place when neither run changed a text with Windows line endings", () => {
+    render(<PopupApp />);
+    emitReady("First line.\r\nSecond line.");
+    const completeUnchanged = () =>
+      act(() => {
+        mocks.streamHandler?.({
+          event: "complete",
+          requestId: mocks.lastRequestId,
+          text: "First line.\nSecond line.",
+          modelUsed: "gpt-6-luna",
+          costUsd: null,
+          elapsedMs: 250,
+          unchanged: true,
+        });
+      });
+
+    fireEvent.keyDown(window, { key: "1" });
+    completeUnchanged();
+    fireEvent.click(screen.getByRole("button", { name: "Shorter" }), { detail: 1 });
+    completeUnchanged();
+
+    expect(screen.getByText("No changes")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Replace/i })).not.toBeInTheDocument();
   });
 
   it("preserves Harper fixes on Enter even if a follow-up AI rewrite returns unchanged", async () => {

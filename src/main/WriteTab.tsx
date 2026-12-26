@@ -29,7 +29,13 @@ import {
 } from "../lib/ipc";
 import { MESSAGES } from "../lib/messages";
 import { formatSourceAppLabel, isEditableTarget } from "../lib/popupLogic";
-import { INITIAL_RESULT, applyRewriteEvent, labelForAction, startRun } from "../lib/rewrite";
+import {
+  INITIAL_RESULT,
+  applyRewriteEvent,
+  isSameText,
+  labelForAction,
+  startRun,
+} from "../lib/rewrite";
 import { useCopiedFlag } from "../lib/useCopiedFlag";
 
 const EDITOR_MAX_CHARS = 40_000;
@@ -147,17 +153,22 @@ export function WriteTab({
     return () => window.clearTimeout(timer);
   }, [text, triggerLintNow]);
 
-  const clearAiResult = useCallback(() => {
-    aiReqIdRef.current += 1;
-    cancelRewrite().catch(() => {});
-    setActiveAction(null);
-    setLastRewriteInput("");
-    setResult(INITIAL_RESULT);
-    setShowDiff(false);
-    setEditingResult(false);
-    resetCopied();
-    setLiveAnnouncement("");
-  }, [resetCopied]);
+  const endRun = useCallback(
+    (nextResult: (prev: ResultState) => ResultState) => {
+      aiReqIdRef.current += 1;
+      cancelRewrite().catch(() => {});
+      setActiveAction(null);
+      setLastRewriteInput("");
+      setResult(nextResult);
+      setShowDiff(false);
+      setEditingResult(false);
+      resetCopied();
+      setLiveAnnouncement("");
+    },
+    [resetCopied],
+  );
+  const clearAiResult = useCallback(() => endRun(() => INITIAL_RESULT), [endRun]);
+  const handleStop = useCallback(() => endRun((prev) => prev.earlier ?? INITIAL_RESULT), [endRun]);
 
   // Grammar settings can change from the popup (+ Dict / Hide rule) and be refreshed when the main
   // window regains focus; re-lint the current editor text when the rules/dictionary signature changes.
@@ -209,7 +220,7 @@ export function WriteTab({
 
       rewriteText(nextRequestId, currentText, req, (evt) => {
         if (evt.requestId !== aiReqIdRef.current) return;
-        const inputIsCurrentText = currentText === latestTextRef.current;
+        const inputIsCurrentText = isSameText(currentText, latestTextRef.current);
         setResult((prev) => applyRewriteEvent(prev, evt, inputIsCurrentText));
         if (evt.event === "complete") {
           setLiveAnnouncement(MESSAGES.popup.resultReadyAnnouncement);
@@ -222,11 +233,6 @@ export function WriteTab({
     },
     [resetCopied],
   );
-
-  const handleStop = useCallback(() => {
-    clearAiResult();
-    if (result.earlier !== null) setResult(result.earlier);
-  }, [clearAiResult, result.earlier]);
 
   const handleSelectAction = useCallback(
     (kind: ActionKind) => {
@@ -535,7 +541,7 @@ export function WriteTab({
         onStop={handleStop}
         onRefine={handleRefine}
         onRetry={() => {
-          if (activeAction) runAction(lastRewriteInput || text, activeAction);
+          if (activeAction) runAction(lastRewriteInput, activeAction);
         }}
         onCopy={(val) => {
           copyToClipboard(val)
