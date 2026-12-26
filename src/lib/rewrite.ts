@@ -38,6 +38,12 @@ export function startRun(prev: ResultState, actionLabel: string): ResultState {
   return { ...INITIAL_RESULT, status: "streaming", actionLabel, earlier: placeable };
 }
 
+/** The state after Stop. The run may have ended just before, so a text already there stays. */
+export function stopRun(prev: ResultState): ResultState {
+  if (prev.status === "complete") return { ...prev, failedRun: null };
+  return prev.earlier ?? INITIAL_RESULT;
+}
+
 function failRun(failed: ResultState): ResultState {
   if (failed.earlier === null) return failed;
   return { ...failed.earlier, failedRun: { ...failed, earlier: null } };

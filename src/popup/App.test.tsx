@@ -487,6 +487,7 @@ describe("PopupApp integration", () => {
     ["fails", { event: "error", error: { code: "ai_network" } }, /Can't reach the AI provider/],
     ["is cut off", { event: "cutOff", partialText: "Impr", detail: null }, /was cut off/],
     ["is stopped", null, null],
+    ["fails just as it is stopped", { event: "error", error: { code: "ai_network" } }, null],
   ])("can still place the improved text after a Refine that %s", async (_name, end, message) => {
     render(<PopupApp />);
     emitReady("Original rough sentence.");
@@ -508,8 +509,10 @@ describe("PopupApp integration", () => {
     emit({ event: "delta", text: "Impr" });
     fireEvent.keyDown(window, { key: "e", ctrlKey: true });
     expect(mocks.openInEditor).toHaveBeenLastCalledWith("Improved polished sentence.");
-    if (end) emit(end);
-    else fireEvent.keyDown(window, { key: "Escape" });
+    act(() => {
+      if (end) emit(end);
+      if (!message) fireEvent.keyDown(window, { key: "Escape" });
+    });
 
     if (message) expect(screen.getByRole("alert")).toHaveTextContent(message);
     else expect(screen.queryByRole("alert")).not.toBeInTheDocument();

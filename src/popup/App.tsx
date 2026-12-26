@@ -57,6 +57,7 @@ import {
   isSameText,
   labelForAction,
   startRun,
+  stopRun,
 } from "../lib/rewrite";
 import { applyTheme } from "../lib/theme";
 import { useCopiedFlag } from "../lib/useCopiedFlag";
@@ -161,7 +162,7 @@ export function PopupApp() {
     [resetCopied],
   );
   const clearAiResult = useCallback(() => endRun(() => INITIAL_RESULT), [endRun]);
-  const handleStop = useCallback(() => endRun((prev) => prev.earlier ?? INITIAL_RESULT), [endRun]);
+  const handleStop = useCallback(() => endRun(stopRun), [endRun]);
 
   const runAction = useCallback(
     (currentText: string, req: ActionRequestDto) => {
