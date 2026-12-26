@@ -90,8 +90,8 @@ impl ProviderKind {
         match self {
             Self::OpenRouter => DEFAULT_MODEL,
             Self::OpenAi => "gpt-6-luna",
-            Self::Anthropic => "claude-haiku-4-5",
-            Self::Gemini => "gemini-2.5-flash-lite",
+            Self::Anthropic => "claude-haiku-5-5",
+            Self::Gemini => "gemini-3.5-flash-lite",
             Self::Ollama => "llama3.2",
             Self::LmStudio => "local-model",
         }
@@ -109,6 +109,8 @@ pub enum ReasoningMode {
     EffortNone,
     /// Reasoning is optional and not mandatory — send `{ "enabled": false }`.
     Disabled,
+    /// Direct Claude Sonnet 5.5 only — its way to skip up-front thinking.
+    BetweenTools,
     /// Reasoning is mandatory — send `{ "effort": "<lowest>" }`.
     LowestEffort(String),
 }
