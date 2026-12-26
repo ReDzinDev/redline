@@ -20,6 +20,8 @@ pub struct AppStatusDto {
     pub hotkey_conflict: Option<String>,
     pub hotkey_paused: bool,
     pub settings_recovered: bool,
+    /// The settings file could not be read at startup: defaults are in use and nothing is saved.
+    pub settings_unreadable: bool,
     pub history_recovered: bool,
     pub welcome_completed: bool,
     pub autostart_enabled: bool,

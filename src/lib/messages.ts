@@ -292,6 +292,8 @@ export const MESSAGES = {
     autoRunLabel: "Run this action automatically when the popup opens",
     settingsRecovered:
       "Your previous settings file couldn't be read, so defaults were restored (backup saved as settings.bad.json).",
+    settingsUnreadable:
+      "Another program is using your settings file, so Redline couldn't read it. Defaults are in use and changes won't be saved. Your file is untouched: restart Redline to load it.",
     historyRecovered:
       "Your previous history file couldn't be read, so a fresh list was started (backup saved as history.bad.json).",
     aiSectionTitle: "AI",

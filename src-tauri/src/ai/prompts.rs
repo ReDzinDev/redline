@@ -76,14 +76,20 @@ pub struct BuiltPrompt {
     pub original_leading_ws: String,
     pub original_trailing_ws: String,
     pub normalized_input: String,
+    pub is_custom: bool,
     pub max_tokens: u32,
 }
 
+/// Line breaks other than `\n` and `\r`: Word's soft line break (Shift+Enter), its page break, and
+/// NEL. They are control characters, so stripping them would join the words around them.
+const SOFT_BREAKS: [char; 3] = ['\u{000B}', '\u{000C}', '\u{0085}'];
+
 pub fn normalize_line_endings(raw: &str) -> (String, LineEnding) {
-    if raw.contains("\r\n") {
-        (raw.replace("\r\n", "\n"), LineEnding::Crlf)
+    let text = raw.replace(SOFT_BREAKS, "\n");
+    if text.contains("\r\n") {
+        (text.replace("\r\n", "\n"), LineEnding::Crlf)
     } else {
-        (raw.to_string(), LineEnding::Lf)
+        (text, LineEnding::Lf)
     }
 }
 
@@ -95,7 +101,7 @@ pub fn restore_line_endings(text: &str, ending: LineEnding) -> String {
 }
 
 /// Sanitizes untrusted model output so previewed text matches what is pasted verbatim:
-/// - Normalizes `\r\n` and bare `\r` to `\n`.
+/// - Normalizes `\r\n`, bare `\r` and soft line breaks to `\n`.
 /// - Strips interior NUL (`U+0000`), C0/C1 control codes (preserving only `\n` and `\t`), DEL,
 ///   and Unicode BiDi override/isolate formatting characters that could spoof visual preview.
 /// - Strips the Unicode tag block (`U+E0000..=U+E007F`): invisible characters that can carry
@@ -113,6 +119,7 @@ pub fn sanitize_output_text(raw: &str) -> String {
                 out.push('\n');
             }
             '\n' | '\t' => out.push(ch),
+            c if SOFT_BREAKS.contains(&c) => out.push('\n'),
             c if c.is_control() => {}
             '\u{061C}'
             | '\u{200E}'
@@ -126,13 +133,14 @@ pub fn sanitize_output_text(raw: &str) -> String {
     out
 }
 
-/// Computes `max_tokens`: estimated input tokens (chars / 3) * 2, floor 1024, cap 8192.
+/// Computes `max_tokens`: (UTF-8 bytes / 3) * 2, floor 1024, cap 8192. Bytes rather than characters,
+/// because scripts with about one token per character (Japanese, Korean, Thai) take 3 bytes each.
 /// Custom actions always receive the 8192 cap.
 pub fn compute_max_tokens(normalized_input: &str, is_custom: bool) -> u32 {
     if is_custom {
         return 8192;
     }
-    let est = (normalized_input.chars().count() / 3).saturating_mul(2);
+    let est = (normalized_input.len() / 3).saturating_mul(2);
     u32::try_from(est).unwrap_or(8192).clamp(1024, 8192)
 }
 
@@ -195,6 +203,7 @@ pub fn build_prompt(action: &Action, raw_input: &str) -> BuiltPrompt {
         original_leading_ws,
         original_trailing_ws,
         normalized_input,
+        is_custom: action.is_custom(),
         max_tokens,
     }
 }
@@ -214,13 +223,16 @@ pub fn postprocess_reply_lf(raw_reply: &str, built: &BuiltPrompt) -> String {
     let trimmed_input = built.normalized_input.trim();
 
     // 2. Strip a wrapping code fence or wrapping quotes ONLY if the input didn't have them.
-    if !has_wrapping_code_fence(trimmed_input)
+    // A custom action may have asked for them.
+    if !built.is_custom
+        && !has_wrapping_code_fence(trimmed_input)
         && let Some(unwrapped) = strip_wrapping_code_fence(&text)
     {
         text = unwrapped;
     }
 
-    if !has_wrapping_double_quotes(trimmed_input)
+    if !built.is_custom
+        && !has_wrapping_double_quotes(trimmed_input)
         && let Some(unwrapped) = strip_wrapping_double_quotes(&text)
     {
         text = unwrapped;
@@ -325,6 +337,46 @@ mod tests {
         let huge = "a".repeat(30_000);
         assert_eq!(compute_max_tokens(&huge, false), 8192);
         assert_eq!(compute_max_tokens("short", true), 8192);
+    }
+
+    #[test]
+    fn max_tokens_leaves_room_for_scripts_with_about_one_token_per_character() {
+        // At chars / 3 * 2 these were cut off, and Retry paid for the same cut again.
+        for text in [
+            "日本語".repeat(500),
+            "ภาษา".repeat(375),
+            "한국어".repeat(500),
+        ] {
+            let chars = text.chars().count() as u32;
+            assert!(compute_max_tokens(&text, false) >= chars * 3 / 2);
+        }
+    }
+
+    #[test]
+    fn soft_line_breaks_become_line_breaks_instead_of_joining_words() {
+        // Word puts U+000B in copied text for Shift+Enter.
+        assert_eq!(sanitize_output_text("one\u{000B}two"), "one\ntwo");
+        assert_eq!(
+            sanitize_output_text("one\u{000C}two\u{0085}three"),
+            "one\ntwo\nthree"
+        );
+        assert_eq!(
+            normalize_line_endings("one\u{000B}two\r\nthree"),
+            ("one\ntwo\nthree".to_string(), LineEnding::Crlf)
+        );
+    }
+
+    #[test]
+    fn custom_action_keeps_the_quotes_or_code_block_it_asked_for() {
+        let quotes = build_prompt(&Action::Custom("Put it in quotes".to_string()), "Hello");
+        assert_eq!(postprocess_reply_lf("\"Hello\"", &quotes), "\"Hello\"");
+        let fence = build_prompt(&Action::Custom("Make it a code block".to_string()), "x = 1");
+        let reply = "```\nx = 1\n```";
+        assert_eq!(postprocess_reply_lf(reply, &fence), reply);
+        assert_eq!(
+            postprocess_reply_lf("<text>\"Hello\"</text>", &quotes),
+            "\"Hello\""
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ import {
   toggleLintRule,
   type ActionKind,
   type ActionRequestDto,
+  type ProviderKind,
   type SettingsDto,
   type ToneOption,
 } from "../lib/ipc";
@@ -52,6 +53,7 @@ function countWords(text: string): number {
 
 interface WriteTabProps {
   text: string;
+  provider?: ProviderKind;
   sourceApp: string | null;
   draftRevision?: number;
   recentCustom: string[];
@@ -65,6 +67,7 @@ interface WriteTabProps {
 
 export function WriteTab({
   text,
+  provider,
   sourceApp,
   draftRevision = 0,
   recentCustom,
@@ -550,9 +553,13 @@ export function WriteTab({
             .catch(() => {});
         }}
         onOpenSettings={onOpenSettings}
-        onOpenCredits={() => {
-          openExternalUrl("openrouter_credits").catch(() => {});
-        }}
+        onOpenCredits={
+          provider === "openrouter"
+            ? () => {
+                openExternalUrl("openrouter_credits").catch(() => {});
+              }
+            : undefined
+        }
         onUseResult={handleUseResult}
       />
 

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ActionRequestDto, RewriteStreamEvent } from "../lib/ipc";
+import type { ActionRequestDto, ProviderKind, RewriteStreamEvent } from "../lib/ipc";
 
 const mocks = vi.hoisted(() => ({
   streamHandler: null as ((evt: RewriteStreamEvent) => void) | null,
@@ -45,15 +45,18 @@ import { WriteTab } from "./WriteTab";
 
 function StatefulWriteTab({
   initialText = "",
+  provider = "openrouter",
   draftRevision = 0,
 }: {
   initialText?: string;
+  provider?: ProviderKind;
   draftRevision?: number;
 }) {
   const [text, setText] = useState(initialText);
   return (
     <WriteTab
       text={text}
+      provider={provider}
       sourceApp="notepad.exe"
       draftRevision={draftRevision}
       recentCustom={[]}
@@ -238,6 +241,18 @@ describe("WriteTab component", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Use this" }), { detail: 1 });
     expect(screen.getByLabelText("Write editor")).toHaveValue("Improved sentence.");
+  });
+
+  it.each([
+    ["openrouter", "Open OpenRouter credits"],
+    ["openai", "Open Settings"],
+  ] as const)("offers the right next step when %s is out of credits", async (provider, next) => {
+    mocks.rewriteText.mockRejectedValueOnce({ code: "ai_payment_required" });
+    render(<StatefulWriteTab initialText="Draft sentence." provider={provider} />);
+    fireEvent.click(screen.getByRole("button", { name: /Improve/i }), { detail: 1 });
+
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByRole("button")).toHaveTextContent(next);
   });
 
   it("starts one rewrite when Ctrl+1 is held down", () => {

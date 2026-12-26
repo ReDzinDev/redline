@@ -63,6 +63,7 @@ const INITIAL_STATUS: AppStatusDto = {
   hotkeyConflict: null,
   hotkeyPaused: false,
   settingsRecovered: false,
+  settingsUnreadable: false,
   historyRecovered: false,
   welcomeCompleted: true,
   autostartEnabled: false,

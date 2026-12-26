@@ -52,8 +52,9 @@ const REGISTERED_FORMAT_START: u32 = 0xC000;
 /// Win32 `GMEM_INVALID_HANDLE` returned by `GlobalFlags` when a handle is not a valid `HGLOBAL`.
 const GMEM_INVALID_HANDLE: u32 = 0x8000;
 
+/// Fits a 4K screenshot (33 MB). Windows lists an image a second time in a format it converts
+/// itself; that copy may not fit, but Windows makes it again from the restored one.
 const MAX_SNAPSHOT_TOTAL_BYTES: usize = 50 * 1024 * 1024;
-const MAX_SINGLE_FORMAT_BYTES: usize = 25 * 1024 * 1024;
 const OPEN_CLIPBOARD_ATTEMPTS: usize = 10;
 const OPEN_CLIPBOARD_BACKOFF: Duration = Duration::from_millis(15);
 const DELAYED_RENDER_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -291,10 +292,7 @@ impl ClipboardSnapshot {
                 continue;
             }
             let size = unsafe { GlobalSize(hglobal) };
-            if size == 0
-                || size > MAX_SINGLE_FORMAT_BYTES
-                || total_bytes.saturating_add(size) > MAX_SNAPSHOT_TOTAL_BYTES
-            {
+            if size == 0 || total_bytes.saturating_add(size) > MAX_SNAPSHOT_TOTAL_BYTES {
                 continue;
             }
 
@@ -535,8 +533,8 @@ struct DelayedPasteState {
 }
 
 /// RAII guard for the hidden `HWND_MESSAGE` delayed-render window.
-/// Declared AFTER `ClipboardSnapshot` and `DelayedPasteState` so even during unwinding
-/// `GWLP_USERDATA` is cleared and `DestroyWindow` runs BEFORE `state` or `snapshot` drop.
+/// Declared AFTER `DelayedPasteState` so even during unwinding `GWLP_USERDATA` is cleared and
+/// `DestroyWindow` runs BEFORE `state` drops.
 struct PasteWindowGuard {
     hwnd: HWND,
 }
@@ -583,7 +581,7 @@ impl PasteWindowGuard {
 impl Drop for PasteWindowGuard {
     fn drop(&mut self) {
         // SAFETY: Detaches `GWLP_USERDATA` before destroying the window so no late callback can
-        // observe a dangling pointer, and always runs before `DelayedPasteState` / `ClipboardSnapshot` drop.
+        // observe a dangling pointer, and always runs before `DelayedPasteState` drops.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
@@ -679,17 +677,15 @@ fn ensure_paste_window_class() -> Result<HINSTANCE, ClipboardError> {
 /// 3. Waits for modifiers to be released, then re-verifies `expected_target` is still foreground
 ///    and `cancelled` is false immediately before sending `Ctrl+V`.
 /// 4. Waits for the target app to pull `WM_RENDERFORMAT` (up to 1 s cap).
-/// 5. Detaches/destroys the paste window and restores the original clipboard snapshot immediately
-///    afterward (unless another app took clipboard ownership or changed it in the meantime). If
-///    ownership was taken before the target rendered the text, returns `ClipboardTaken` so
-///    callers never write a copy fallback over the newer clipboard data.
+/// 5. Restores the original clipboard snapshot (unless another app took clipboard ownership or
+///    changed it in the meantime), then destroys the paste window. If ownership was taken before
+///    the target rendered the text, returns `ClipboardTaken` so callers never write a copy
+///    fallback over the newer clipboard data.
 pub fn paste_with_delayed_rendering(
     text: &str,
     expected_target: (isize, u32),
     cancelled: &AtomicBool,
 ) -> Result<DelayedPasteOutcome, ClipboardError> {
-    // Drop order is LIFO: `msg_window` drops first (detaching GWLP_USERDATA & destroying HWND),
-    // then `state`, then `snapshot` (calling EmptyClipboard safely with no live paste_wndproc).
     let mut snapshot = ClipboardSnapshot::capture()?;
     let captured_sequence = snapshot.captured_sequence();
     // Until EmptyClipboard actually runs below, fallible setup errors must not restore (and thus
@@ -709,9 +705,13 @@ pub fn paste_with_delayed_rendering(
     let msg_window = PasteWindowGuard::create(hinstance)?;
     msg_window.attach_state(&state);
     let msg_hwnd = msg_window.hwnd();
+    // Destroying a window that still owes the clipboard its text changes the clipboard sequence,
+    // and the guarded restore then takes that for another app's copy and gives up. So the snapshot
+    // must be restored first: moved here, it also drops before `msg_window` and `state`.
+    let mut snapshot = snapshot;
 
     // Set delayed-rendered CF_UNICODETEXT + Win+V exclusion markers while owning the clipboard.
-    let owned_sequence = {
+    {
         let _guard = open_clipboard_with_retry(Some(msg_hwnd))?;
         // If another app copied after our snapshot, do not empty its newer clipboard content;
         // leaving it intact means there is nothing we can later restore over safely.
@@ -731,10 +731,8 @@ pub fn paste_with_delayed_rendering(
             return Err(ClipboardError::Os(err.to_string()));
         }
         unsafe { write_exclusion_markers() };
-        let owned = sequence_number();
-        snapshot.arm(owned);
-        owned
-    };
+        snapshot.arm(sequence_number());
+    }
 
     input::wait_for_modifiers_released(PASTE_MODIFIER_WAIT_TIMEOUT);
 
@@ -743,26 +741,25 @@ pub fn paste_with_delayed_rendering(
     let target_still_fg =
         !was_cancelled && focus::is_foreground_target(expected_target.0, expected_target.1);
     if was_cancelled || !target_still_fg {
-        let still_owner = unsafe { GetClipboardOwner() }.ok() == Some(msg_hwnd);
-        drop(msg_window);
-        if was_cancelled {
-            if still_owner {
-                if let Err(err) = snapshot.restore_if_sequence(owned_sequence) {
-                    log::warn!("failed to restore clipboard after cancelled paste: {err}");
-                }
-            } else {
+        // Read the sequence only now: closing the clipboard changed it once more, when Windows added
+        // the formats it converts itself.
+        let restored = match clipboard_sequence_if_owned_by(msg_hwnd) {
+            Some(sequence) => snapshot.restore_if_sequence(sequence),
+            None => {
                 snapshot.disarm();
+                Ok(false)
             }
-            return Ok(DelayedPasteOutcome::Cancelled);
+        };
+        if let Err(err) = &restored {
+            log::warn!("failed to restore clipboard after an unsent paste: {err}");
         }
-        if !still_owner {
-            snapshot.disarm();
-            return Ok(DelayedPasteOutcome::ClipboardTaken);
-        }
-        // If another app copied between dropping our window and restoring, keep that newer data.
-        return Ok(match snapshot.restore_if_sequence(owned_sequence) {
-            Ok(true) | Err(_) => DelayedPasteOutcome::FocusLost,
-            Ok(false) => DelayedPasteOutcome::ClipboardTaken,
+        return Ok(if was_cancelled {
+            DelayedPasteOutcome::Cancelled
+        } else if matches!(restored, Ok(false)) {
+            // Another app copied in the meantime; keep that newer data.
+            DelayedPasteOutcome::ClipboardTaken
+        } else {
+            DelayedPasteOutcome::FocusLost
         });
     }
 
@@ -816,7 +813,7 @@ pub fn paste_with_delayed_rendering(
     let rendered = state.rendered.get();
     let ownership_lost = state.ownership_lost.get();
     let cancelled_mid = cancelled.load(Ordering::SeqCst);
-    let owned_before_drop = if ownership_lost {
+    let owned_sequence = if ownership_lost {
         None
     } else {
         clipboard_sequence_if_owned_by(msg_hwnd)
@@ -826,10 +823,7 @@ pub fn paste_with_delayed_rendering(
         start.elapsed().as_millis()
     );
 
-    // Explicitly detach and destroy the paste window BEFORE restoring the snapshot.
-    drop(msg_window);
-
-    let restore_skipped = if let Some(expected) = owned_before_drop {
+    let restore_skipped = if let Some(expected) = owned_sequence {
         matches!(snapshot.restore_if_sequence(expected), Ok(false))
     } else {
         // Another application took clipboard ownership while we waited — do not clobber it.
@@ -847,6 +841,109 @@ pub fn paste_with_delayed_rendering(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Re-runs the test `name` in a process of its own inside a private window station, which has
+    /// its own clipboard. Returns true in that process; the real clipboard is never opened.
+    fn in_private_window_station(name: &str) -> bool {
+        const CHILD: &str = "REDLINE_PRIVATE_WINDOW_STATION_TEST";
+        const ALL_ACCESS: u32 = 0x000F_037F;
+        const DESKTOP_ALL_ACCESS: u32 = 0x000F_01FF;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateWindowStationW(n: PCWSTR, f: u32, a: u32, s: *const c_void) -> *mut c_void;
+            fn SetProcessWindowStation(station: *mut c_void) -> i32;
+            fn GetProcessWindowStation() -> *mut c_void;
+            fn CreateDesktopW(
+                name: PCWSTR,
+                device: PCWSTR,
+                mode: *const c_void,
+                flags: u32,
+                access: u32,
+                security: *const c_void,
+            ) -> *mut c_void;
+            fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        }
+
+        if std::env::var_os(CHILD).is_none() {
+            let path = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", &path, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run test in a private window station");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return false;
+        }
+
+        // SAFETY: Plain Win32 calls with null or static arguments; every result is checked before
+        // the test may touch a clipboard.
+        unsafe {
+            let user_station = GetProcessWindowStation();
+            let station = CreateWindowStationW(PCWSTR::null(), 0, ALL_ACCESS, std::ptr::null());
+            assert!(!station.is_null(), "CreateWindowStationW failed");
+            assert_ne!(SetProcessWindowStation(station), 0);
+            assert_ne!(GetProcessWindowStation(), user_station);
+            let desktop = CreateDesktopW(
+                w!("redline-test"),
+                PCWSTR::null(),
+                std::ptr::null(),
+                0,
+                DESKTOP_ALL_ACCESS,
+                std::ptr::null(),
+            );
+            assert!(!desktop.is_null(), "CreateDesktopW failed");
+            assert_ne!(SetThreadDesktop(desktop), 0);
+        }
+        true
+    }
+
+    fn clipboard_text() -> Option<String> {
+        read_unicode_text(100).expect("read clipboard").text
+    }
+
+    // One test, because all private window stations of a login session share one clipboard.
+    #[test]
+    fn clipboard_survives_a_paste_that_never_reaches_the_target() {
+        if !in_private_window_station("clipboard_survives_a_paste_that_never_reaches_the_target") {
+            return;
+        }
+
+        // No window has the focus here, so the paste stops after it has taken the clipboard.
+        write_plain_unicode_text("copied by the user").expect("write");
+        let cancelled = AtomicBool::new(false);
+        let outcome = paste_with_delayed_rendering("result", (1, 1), &cancelled).expect("paste");
+        assert_eq!(outcome, DelayedPasteOutcome::FocusLost);
+        assert_eq!(clipboard_text().as_deref(), Some("copied by the user"));
+
+        // A 4K screenshot: 40-byte header and 3840 x 2160 pixels of 4 bytes.
+        let mut dib = vec![0x7Fu8; 40 + 3840 * 2160 * 4];
+        dib[..40].fill(0);
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&3840i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2160i32.to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        {
+            let _guard = open_clipboard_with_retry(None).expect("open");
+            unsafe { EmptyClipboard() }.expect("empty");
+            unsafe { set_hglobal_bytes(CF_DIB, &dib) }.expect("set image");
+        }
+        let snapshot = ClipboardSnapshot::capture().expect("snapshot");
+        write_plain_unicode_text("selection").expect("write");
+        assert!(
+            snapshot
+                .restore_if_sequence(sequence_number())
+                .expect("restore")
+        );
+        let restored = ClipboardSnapshot::capture().expect("snapshot");
+        let image = restored.formats.iter().find(|f| f.format_id == CF_DIB);
+        assert!(image.is_some_and(|image| image.bytes[..dib.len()] == dib));
+    }
 
     #[test]
     fn snapshot_arm_and_disarm_control_drop_restore() {

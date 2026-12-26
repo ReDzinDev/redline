@@ -494,6 +494,7 @@ pub fn run() {
             let hotkey = loaded.settings.hotkey.clone();
             let safe_hotkey = sanitize_log_value(&hotkey, 64);
             let first_launch = !loaded.settings.welcome_completed;
+            let settings_unreadable = loaded.settings.file_unreadable;
 
             let worker = PlatformWorker::spawn();
             let grammar = GrammarEngine::new(
@@ -510,8 +511,8 @@ pub fn run() {
                 log::info!("registered global shortcut '{safe_hotkey}'");
             }
 
-            let open_main_on_start = first_launch || conflict.is_some();
-            let initial_nav = if conflict.is_some() {
+            let open_main_on_start = first_launch || conflict.is_some() || settings_unreadable;
+            let initial_nav = if conflict.is_some() || settings_unreadable {
                 "settings"
             } else {
                 "write"

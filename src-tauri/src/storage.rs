@@ -6,6 +6,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 const RENAME_RETRY_DELAYS_MS: &[u64] = &[10, 20, 40, 80];
+/// Waits for a scanner or backup program to let go of a file at startup (1.3 s in total).
+const READ_RETRY_DELAYS_MS: &[u64] = &[20, 40, 80, 160, 320, 640];
 
 /// Result of loading a JSON state file with corrupt-file recovery.
 pub enum JsonFileLoad<T> {
@@ -18,8 +20,28 @@ pub enum JsonFileLoad<T> {
         /// True when a `*.bad.json` backup exists beside the loaded file.
         had_backup: bool,
     },
-    /// The file was oversized, unreadable, or invalid JSON; it was renamed to `*.bad.json`.
+    /// The file was oversized or invalid JSON; it was renamed to `*.bad.json`.
     Corrupt,
+    /// The file exists but could not be read, for example because another program holds it open.
+    /// Its content may be fine, so it was left alone and must not be overwritten.
+    Unreadable,
+}
+
+/// The error for saving over a file that was `Unreadable` when it was loaded.
+pub fn unreadable_file_error() -> std::io::Error {
+    std::io::Error::other("the existing file could not be read at startup; restart Redline")
+}
+
+fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    for &delay_ms in READ_RETRY_DELAYS_MS {
+        match fs::read(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    fs::read(path)
 }
 
 /// Sibling corrupt-recovery backup path (`foo.json` -> `foo.bad.json`).
@@ -33,9 +55,9 @@ fn backup_corrupt_file(path: &Path) {
     }
 }
 
-/// Reads and parses `path` with a `max_bytes` cap. Oversized, unreadable, or invalid files are
-/// renamed to `*.bad.json` and reported as `Corrupt`; a missing file reports whether a stale
-/// backup already exists.
+/// Reads and parses `path` with a `max_bytes` cap. Oversized or invalid files are renamed to
+/// `*.bad.json` and reported as `Corrupt`; a file that stays locked is reported as `Unreadable`;
+/// a missing file reports whether a stale backup already exists.
 pub fn load_json_file<T: DeserializeOwned>(
     path: &Path,
     max_bytes: u64,
@@ -55,8 +77,8 @@ pub fn load_json_file<T: DeserializeOwned>(
         backup_corrupt_file(path);
         return JsonFileLoad::Corrupt;
     }
-    match fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str::<T>(&raw) {
+    match read_with_retry(path) {
+        Ok(raw) => match serde_json::from_slice::<T>(&raw) {
             Ok(value) => JsonFileLoad::Loaded { value, had_backup },
             Err(err) => {
                 log::warn!(
@@ -71,11 +93,10 @@ pub fn load_json_file<T: DeserializeOwned>(
         },
         Err(err) => {
             log::warn!(
-                "failed reading {label} file ({}); starting fresh",
+                "failed reading {label} file ({}); leaving it untouched for this session",
                 err.kind()
             );
-            backup_corrupt_file(path);
-            JsonFileLoad::Corrupt
+            JsonFileLoad::Unreadable
         }
     }
 }
@@ -140,6 +161,17 @@ pub mod test_util {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
+
+    /// Opens `path` the way another program can: nobody else may read it until the handle drops.
+    #[cfg(windows)]
+    pub fn lock_file(path: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(4) // FILE_SHARE_DELETE: a rename would still succeed.
+            .open(path)
+            .expect("lock file")
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +191,36 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).expect("read 2"), r#"{"a":2}"#);
         assert!(!target.with_extension("json.tmp").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_locked_for_a_moment_is_read_once_it_is_free() {
+        let dir = temp_dir("lock_short");
+        let path = dir.join("sample.json");
+        fs::write(&path, "[1]").expect("write");
+        let lock = crate::storage::test_util::lock_file(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(lock);
+        });
+
+        let loaded = load_json_file::<Vec<u8>>(&path, 100, "sample");
+        assert!(matches!(loaded, JsonFileLoad::Loaded { value, .. } if value == [1]));
+        assert!(!corrupt_backup_path(&path).exists());
+        release.join().expect("release");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_corrupt() {
+        let dir = temp_dir("not_utf8");
+        let path = dir.join("sample.json");
+        fs::write(&path, [0xFF, 0xFE]).expect("write");
+        let loaded = load_json_file::<Vec<u8>>(&path, 100, "sample");
+        assert!(matches!(loaded, JsonFileLoad::Corrupt));
+        assert!(corrupt_backup_path(&path).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

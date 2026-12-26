@@ -22,6 +22,7 @@ export interface AppStatusDto {
   hotkeyConflict: string | null;
   hotkeyPaused: boolean;
   settingsRecovered: boolean;
+  settingsUnreadable: boolean;
   historyRecovered: boolean;
   welcomeCompleted: boolean;
   autostartEnabled: boolean;

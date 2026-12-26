@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::app_info::{EDITOR_MAX_INPUT_CHARS, sanitize_log_value};
-use crate::storage::{JsonFileLoad, corrupt_backup_path, load_json_file, write_atomic_json};
+use crate::storage::{
+    JsonFileLoad, corrupt_backup_path, load_json_file, unreadable_file_error, write_atomic_json,
+};
 
 pub const HISTORY_VERSION: u32 = 1;
 pub const MAX_HISTORY_ENTRIES: usize = 20;
@@ -64,6 +66,8 @@ pub struct HistoryStore {
     path: PathBuf,
     entries: Vec<HistoryEntry>,
     pub recovered_from_corrupt: bool,
+    /// The saved history could not be read at startup, so nothing may replace it except `clear`.
+    file_unreadable: bool,
 }
 
 pub fn history_path(data_dir: &Path) -> PathBuf {
@@ -76,6 +80,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 impl HistoryStore {
     pub fn load_from_path(path: PathBuf) -> Self {
+        let mut file_unreadable = false;
         let (entries, recovered_from_corrupt) =
             match load_json_file::<HistoryFile>(&path, MAX_HISTORY_FILE_BYTES, "history") {
                 JsonFileLoad::Loaded {
@@ -87,11 +92,16 @@ impl HistoryStore {
                 }
                 JsonFileLoad::Missing { had_backup } => (Vec::new(), had_backup),
                 JsonFileLoad::Corrupt => (Vec::new(), true),
+                JsonFileLoad::Unreadable => {
+                    file_unreadable = true;
+                    (Vec::new(), false)
+                }
             };
         Self {
             path,
             entries,
             recovered_from_corrupt,
+            file_unreadable,
         }
     }
 
@@ -143,6 +153,7 @@ impl HistoryStore {
     pub fn clear(&mut self) -> std::io::Result<()> {
         self.entries.clear();
         self.recovered_from_corrupt = false;
+        self.file_unreadable = false;
         let bad_path = corrupt_backup_path(&self.path);
         if bad_path.exists() {
             fs::remove_file(&bad_path)?;
@@ -151,6 +162,9 @@ impl HistoryStore {
     }
 
     fn persist(&self) -> std::io::Result<()> {
+        if self.file_unreadable {
+            return Err(unreadable_file_error());
+        }
         let payload = HistoryFile {
             version: HISTORY_VERSION,
             entries: self.entries.clone(),
