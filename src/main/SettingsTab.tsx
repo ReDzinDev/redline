@@ -414,6 +414,15 @@ export function SettingsTab({
         </div>
       )}
 
+      {status.settingsUnreadable && (
+        <div
+          role="alert"
+          className="rounded-md border border-status-warning bg-elevated px-4 py-3 text-xs text-ink"
+        >
+          {MESSAGES.settings.settingsUnreadable}
+        </div>
+      )}
+
       {status.historyRecovered && (
         <div
           role="status"

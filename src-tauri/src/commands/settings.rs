@@ -48,12 +48,13 @@ pub fn get_app_status(
     state: State<'_, AppState>,
 ) -> Result<AppStatusDto, ApiErrorDto> {
     require_known_window(&window)?;
-    let (active_provider, hotkey, welcome_completed) = {
+    let (active_provider, hotkey, welcome_completed, settings_unreadable) = {
         let guard = state.settings.lock_ok();
         (
             guard.active_provider(),
             guard.hotkey.clone(),
             guard.welcome_completed,
+            guard.file_unreadable,
         )
     };
     let provider_key_status = secrets::provider_key_status();
@@ -77,6 +78,7 @@ pub fn get_app_status(
         hotkey_conflict,
         hotkey_paused: state.hotkey_paused.load(Ordering::SeqCst),
         settings_recovered: state.settings_recovered,
+        settings_unreadable,
         history_recovered,
         welcome_completed,
         autostart_enabled,
@@ -497,6 +499,12 @@ pub fn toggle_lint_rule(
     Ok(dto)
 }
 
+/// Whether saving `next` has to register it with Windows. After a conflict the saved shortcut is
+/// not registered, so recording the same one again must try again instead of clearing the warning.
+fn must_register_hotkey(paused: bool, previous: &str, next: &str, in_conflict: bool) -> bool {
+    !paused && (previous != next || in_conflict)
+}
+
 #[tauri::command]
 pub fn save_hotkey(
     app: AppHandle,
@@ -514,7 +522,9 @@ pub fn save_hotkey(
     let previous = state.settings.lock_ok().hotkey.clone();
 
     let paused = state.hotkey_paused.load(Ordering::SeqCst);
-    if !paused && previous != next {
+    let in_conflict = state.hotkey_conflict.lock_ok().is_some();
+    let register = must_register_hotkey(paused, &previous, next, in_conflict);
+    if register {
         let _ = app.global_shortcut().unregister(previous.as_str());
         if let Err(err) = app.global_shortcut().register(next) {
             // Re-register previous hotkey if the new one is unavailable.
@@ -536,7 +546,7 @@ pub fn save_hotkey(
             Ok(dto)
         }
         Err(err) => {
-            if !paused && previous != next {
+            if register {
                 let _ = app.global_shortcut().unregister(next);
                 let _ = app.global_shortcut().register(previous.as_str());
             }
@@ -624,6 +634,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("redline_settings_cmd_{label}_{nanos}"));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn recording_the_same_hotkey_again_retries_a_conflict() {
+        let (same, other) = ("Ctrl+Alt+G", "Ctrl+Alt+H");
+        assert!(must_register_hotkey(false, same, same, true));
+        assert!(must_register_hotkey(false, same, other, false));
+        assert!(!must_register_hotkey(false, same, same, false));
+        assert!(!must_register_hotkey(true, same, other, true));
     }
 
     #[test]

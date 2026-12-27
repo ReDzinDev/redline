@@ -69,6 +69,7 @@ const BASE_STATUS: AppStatusDto = {
   hotkeyConflict: null,
   hotkeyPaused: false,
   settingsRecovered: false,
+  settingsUnreadable: false,
   historyRecovered: false,
   welcomeCompleted: false,
   autostartEnabled: false,

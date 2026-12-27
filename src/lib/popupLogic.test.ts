@@ -161,6 +161,9 @@ describe("keyboard guards and formatting", () => {
   it("formats cost, duration, and process names cleanly", () => {
     expect(formatCostUsd(0.00002)).toBe("$0.00002");
     expect(formatCostUsd(0)).toBe("$0");
+    expect(formatCostUsd(1)).toBe("$1.00");
+    expect(formatCostUsd(2.5)).toBe("$2.50");
+    expect(formatCostUsd(0.0123)).toBe("$0.0123");
     expect(formatCostUsd(null)).toBe("");
     expect(formatElapsedSeconds(620)).toBe("0.6 s");
     expect(formatSourceAppLabel("Slack.exe")).toBe("Slack");

@@ -296,6 +296,7 @@ export function MainApp() {
         {activeTab === "write" && (
           <WriteTab
             text={editorText}
+            provider={settings.provider}
             sourceApp={editorSourceApp}
             draftRevision={draftRevision}
             recentCustom={settings.recentCustomInstructions}

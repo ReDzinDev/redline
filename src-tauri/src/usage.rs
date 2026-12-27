@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{UsagePeriodDto, UsageSummaryDto};
-use crate::storage::{JsonFileLoad, corrupt_backup_path, load_json_file, write_atomic_json};
+use crate::storage::{
+    JsonFileLoad, corrupt_backup_path, load_json_file, unreadable_file_error, write_atomic_json,
+};
 
 pub const USAGE_VERSION: u32 = 1;
 pub const MAX_USAGE_DAYS: i64 = 90;
@@ -45,6 +47,8 @@ pub struct UsageStore {
     /// Keyed by local civil day number (days since 1970-01-01).
     days: BTreeMap<i64, (u64, f64)>,
     pub recovered_from_corrupt: bool,
+    /// The saved usage could not be read at startup, so nothing may replace it except `reset`.
+    file_unreadable: bool,
 }
 
 pub fn usage_path(data_dir: &Path) -> PathBuf {
@@ -129,6 +133,7 @@ pub fn today_local_days() -> i64 {
 
 impl UsageStore {
     pub fn load_from_path(path: PathBuf) -> Self {
+        let mut file_unreadable = false;
         let (days, recovered_from_corrupt) =
             match load_json_file::<UsageFile>(&path, MAX_USAGE_FILE_BYTES, "usage") {
                 JsonFileLoad::Loaded { value, had_backup } => {
@@ -144,11 +149,16 @@ impl UsageStore {
                 }
                 JsonFileLoad::Missing { had_backup } => (BTreeMap::new(), had_backup),
                 JsonFileLoad::Corrupt => (BTreeMap::new(), true),
+                JsonFileLoad::Unreadable => {
+                    file_unreadable = true;
+                    (BTreeMap::new(), false)
+                }
             };
         Self {
             path,
             days,
             recovered_from_corrupt,
+            file_unreadable,
         }
     }
 
@@ -214,6 +224,7 @@ impl UsageStore {
     pub fn reset(&mut self) -> std::io::Result<()> {
         self.days.clear();
         self.recovered_from_corrupt = false;
+        self.file_unreadable = false;
         let backup = corrupt_backup_path(&self.path);
         if backup.exists() {
             let _ = fs::remove_file(backup);
@@ -221,19 +232,17 @@ impl UsageStore {
         self.save()
     }
 
+    /// Counts back from the day being recorded, never from the newest stored day: a day recorded
+    /// while the clock was ahead would make every later day look too old to keep.
     fn prune(&mut self, reference_day: i64) {
-        let newest = self
-            .days
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(reference_day)
-            .max(reference_day);
-        let oldest_keep = newest - (MAX_USAGE_DAYS - 1);
+        let oldest_keep = reference_day - (MAX_USAGE_DAYS - 1);
         self.days.retain(|&day, _| day >= oldest_keep);
     }
 
     fn save(&self) -> std::io::Result<()> {
+        if self.file_unreadable {
+            return Err(unreadable_file_error());
+        }
         let days = self
             .days
             .iter()
@@ -315,6 +324,22 @@ mod tests {
         let s = store.summary_for_day(today);
         assert_eq!(s.today.requests, 3);
         assert!((s.today.cost_usd - 0.0025).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_day_recorded_with_the_clock_ahead_does_not_hide_later_usage() {
+        let dir = temp_dir("future");
+        let mut store = UsageStore::load_from_path(usage_path(&dir));
+        let today = days_from_civil(2026, 12, 1);
+
+        store.record_on_day(today + 400, Some(1.0)).expect("ahead");
+        store.record_on_day(today, Some(0.01)).expect("today");
+        store.record_on_day(today + 1, Some(0.02)).expect("next");
+
+        let s = store.summary_for_day(today + 1);
+        assert_eq!(s.today.requests, 1);
+        assert_eq!(s.last_7_days.requests, 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -67,12 +67,17 @@ export function shouldIgnoreGlobalEnter(
   return upper === "BUTTON" || upper === "A";
 }
 
+/** Drops trailing zeros but keeps two decimals: 1.0000 -> 1.00, 0.0120 -> 0.012. */
+function trimCents(fixed: string): string {
+  return fixed.replace(/(\.\d{2}\d*?)0+$/, "$1");
+}
+
 export function formatCostUsd(costUsd: number | null): string {
   if (costUsd === null || Number.isNaN(costUsd)) return "";
   if (costUsd === 0) return "$0";
-  if (costUsd < 0.0001) return `$${costUsd.toFixed(6).replace(/0+$/, "")}`;
-  if (costUsd < 0.01) return `$${costUsd.toFixed(5).replace(/0+$/, "")}`;
-  return `$${costUsd.toFixed(4).replace(/0+$/, "")}`;
+  if (costUsd < 0.0001) return `$${trimCents(costUsd.toFixed(6))}`;
+  if (costUsd < 0.01) return `$${trimCents(costUsd.toFixed(5))}`;
+  return `$${trimCents(costUsd.toFixed(4))}`;
 }
 
 export function formatElapsedSeconds(elapsedMs: number | null): string {

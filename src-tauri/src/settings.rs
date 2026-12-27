@@ -9,7 +9,7 @@ use crate::app_info::{
     CUSTOM_INSTRUCTION_MAX_CHARS, DEFAULT_HOTKEY, DEFAULT_LMSTUDIO_BASE_URL, DEFAULT_MODEL,
     DEFAULT_OLLAMA_BASE_URL,
 };
-use crate::storage::{JsonFileLoad, load_json_file, write_atomic_json};
+use crate::storage::{JsonFileLoad, load_json_file, unreadable_file_error, write_atomic_json};
 
 pub const SETTINGS_VERSION: u32 = 1;
 pub const MAX_RECENT_CUSTOM_INSTRUCTIONS: usize = 5;
@@ -42,6 +42,10 @@ pub struct Settings {
     pub recent_custom_instructions: Vec<String>,
     pub welcome_completed: bool,
     pub key_health: KeyHealth,
+    /// The saved settings could not be read at startup, so these are defaults that must not
+    /// replace them: `save_to_path` refuses.
+    #[serde(skip)]
+    pub file_unreadable: bool,
 }
 
 /// A key that has worked keeps being treated as "couldn't verify right now" on a persistent 401
@@ -120,6 +124,7 @@ impl Default for Settings {
             recent_custom_instructions: Vec::new(),
             welcome_completed: false,
             key_health: KeyHealth::default(),
+            file_unreadable: false,
         }
     }
 }
@@ -227,16 +232,24 @@ impl Settings {
             .truncate(MAX_RECENT_CUSTOM_INSTRUCTIONS);
     }
 
-    /// Adds a word to the personal dictionary (case-insensitive deduplication).
-    /// Returns `Ok(true)` if newly added, `Ok(false)` if already present.
+    /// Adds a word to the personal dictionary. If it is saved with other capitals, the lowercase
+    /// word replaces that entry: the grammar check accepts every spelling of a lowercase entry, but
+    /// only the exact spelling of any other. Returns `Ok(false)` if the word is already accepted.
     pub fn add_dictionary_word(&mut self, raw: &str) -> Result<bool, &'static str> {
-        let word = sanitize_dictionary_word(raw)?;
+        let mut word = sanitize_dictionary_word(raw)?;
+        let lowercase = word.to_lowercase();
         if self
             .personal_dictionary
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&word))
+            .any(|existing| *existing == word || *existing == lowercase)
         {
             return Ok(false);
+        }
+        let before = self.personal_dictionary.len();
+        self.personal_dictionary
+            .retain(|existing| existing.to_lowercase() != lowercase);
+        if self.personal_dictionary.len() != before {
+            word = lowercase;
         }
         if self.personal_dictionary.len() >= MAX_DICTIONARY_WORDS {
             return Err("Personal dictionary limit reached");
@@ -281,7 +294,7 @@ impl Settings {
 #[derive(Debug)]
 pub struct LoadedSettings {
     pub settings: Settings,
-    /// True if an unreadable or corrupt settings file was renamed to `settings.bad.json`.
+    /// True if a corrupt settings file was renamed to `settings.bad.json`.
     pub recovered_from_corrupt: bool,
 }
 
@@ -290,7 +303,8 @@ pub fn settings_path(config_dir: &Path) -> PathBuf {
 }
 
 /// Loads settings from `path`. Never crashes on corrupt JSON: renames the broken file
-/// to `settings.bad.json` and returns defaults with `recovered_from_corrupt = true`.
+/// to `settings.bad.json` and returns defaults with `recovered_from_corrupt = true`. A file that
+/// stays locked gives defaults with `file_unreadable = true`.
 pub fn load_from_path(path: &Path) -> LoadedSettings {
     let mut parsed = match load_json_file::<Settings>(path, MAX_SETTINGS_FILE_BYTES, "settings") {
         JsonFileLoad::Loaded { value, .. } => value,
@@ -304,6 +318,19 @@ pub fn load_from_path(path: &Path) -> LoadedSettings {
             return LoadedSettings {
                 settings: Settings::default(),
                 recovered_from_corrupt: true,
+            };
+        }
+        JsonFileLoad::Unreadable => {
+            return LoadedSettings {
+                settings: Settings {
+                    // There is a settings file, so this is no first launch.
+                    welcome_completed: true,
+                    // History may have been turned off.
+                    history_enabled: false,
+                    file_unreadable: true,
+                    ..Settings::default()
+                },
+                recovered_from_corrupt: false,
             };
         }
     };
@@ -376,6 +403,9 @@ pub fn load_from_path(path: &Path) -> LoadedSettings {
 }
 
 pub fn save_to_path(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    if settings.file_unreadable {
+        return Err(unreadable_file_error());
+    }
     let serialized = serde_json::to_string_pretty(settings)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     write_atomic_json(path, &serialized)
@@ -517,6 +547,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_settings_file_locked_during_startup_is_never_overwritten() {
+        let dir = temp_dir("locked");
+        let path = settings_path(&dir);
+        let saved = Settings {
+            theme: "dark".to_string(),
+            personal_dictionary: vec!["Tauri".to_string()],
+            welcome_completed: true,
+            ..Settings::default()
+        };
+        save_to_path(&path, &saved).expect("save settings");
+
+        let lock = crate::storage::test_util::lock_file(&path);
+        let session = load_from_path(&path).settings;
+        drop(lock);
+        assert!(session.file_unreadable && session.welcome_completed && !session.history_enabled);
+        assert!(save_to_path(&path, &session).is_err());
+
+        assert_eq!(load_from_path(&path).settings, saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn key_health_restarts_the_401_window_when_the_clock_goes_back() {
         let mut health = KeyHealth {
@@ -557,10 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_word_saved_with_other_capitals_makes_every_spelling_accepted() {
+        let mut s = Settings::default();
+        assert_eq!(s.add_dictionary_word("Redlinexyz"), Ok(true));
+        assert_eq!(s.add_dictionary_word("REDLINEXYZ"), Ok(true));
+        // One entry left, in lowercase.
+        assert_eq!(s.personal_dictionary, vec!["redlinexyz"]);
+        assert_eq!(s.add_dictionary_word("Redlinexyz"), Ok(false));
+
+        let engine =
+            crate::grammar::GrammarEngine::new("american", s.personal_dictionary, Vec::new());
+        for word in ["redlinexyz", "Redlinexyz", "REDLINEXYZ"] {
+            let lints = engine.lint(&format!("We ship {word} on Windows."), 1).lints;
+            assert!(!lints.iter().any(|lint| lint.flagged == word), "{word}");
+        }
+    }
+
+    #[test]
     fn personal_dictionary_and_rule_toggles_validate_and_deduplicate() {
         let mut s = Settings::default();
         assert_eq!(s.add_dictionary_word("Tauri"), Ok(true));
-        assert_eq!(s.add_dictionary_word("tauri"), Ok(false));
+        assert_eq!(s.add_dictionary_word("Tauri"), Ok(false));
         assert_eq!(s.add_dictionary_word("OpenRouter"), Ok(true));
         assert!(s.add_dictionary_word("two words").is_err());
         assert!(s.add_dictionary_word("12345").is_err());
