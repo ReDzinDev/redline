@@ -133,8 +133,17 @@ function containsWords(text: string, part: string): boolean {
   return words.some((_, i) => wanted.every((word, j) => words[i + j] === word));
 }
 
+/**
+ * About 1,000 replaced words. With more changed than that, Undo puts the whole text back instead of
+ * mixing two unrelated versions, however fast the comparison is.
+ */
+const MAX_UNDO_EDITS = 2000;
+
 function editsBetween(from: string, to: string): TextEdit[] {
-  const parts = diffArrays(splitWords(from), splitWords(to), { timeout: 250 });
+  const parts = diffArrays(splitWords(from), splitWords(to), {
+    timeout: 250,
+    maxEditLength: MAX_UNDO_EDITS,
+  });
   if (!parts) {
     // Too different to compare word by word: one edit between the shared start and end.
     const shorter = Math.min(from.length, to.length);
